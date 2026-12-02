@@ -1,0 +1,45 @@
+# Build directories & binaries
+cmake-build-debug/
+build/
+Build/
+build_win/
+build-riscv/
+drops/
+*.so
+*.dll
+*.exe
+*.obj
+*.o
+*.a
+*.lib
+
+# IDE & OS files
+.vscode/
+.idea/
+*.*~
+.DS_Store
+Thumbs.db
+
+# Large local SDKs, raw calibration images & runtime logs
+3rdparty/opencv-mingw64/
+3rdparty/eigen3/
+calib_data/
+data/
+doxgen_generated/
+ov_msckf_timing.txt
+log.txt
+log-riscv.txt
+
+# Keep lightweight sim trajectories, ignore >100MB benchmark CSV dumps
+ov_data/euroc_mav/
+ov_data/tum_vi/
+ov_data/uzh_fpv/
+
+# Ignore raw per-run blackbox CSV logs, keep comparison figure
+outputs/blackbox_logs/run_*/
+outputs/blackbox_logs/history_index.jsonl
+outputs/blackbox_logs/comparison_summary.json
+
+# Python cache
+__pycache__/
+*.py[cod]
