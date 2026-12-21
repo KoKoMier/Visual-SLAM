@@ -1,26 +1,8 @@
 /*
  * OpenVINS: An Open Platform for Visual-Inertial Research
- * Copyright (C) 2019 Patrick Geneva
- * Copyright (C) 2019 Kevin Eckenhoff
- * Copyright (C) 2019 Guoquan Huang
- * Copyright (C) 2019 OpenVINS Contributors
- *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #ifndef OV_MSCKF_VIOMANAGER_H
 #define OV_MSCKF_VIOMANAGER_H
-
 
 #include <string>
 #include <algorithm>
@@ -46,92 +28,53 @@
 #include "update/UpdaterZeroVelocity.h"
 
 #include "VioManagerOptions.h"
-
+#include "StereoAnchorReloc.h"
 
 namespace ov_msckf {
 
-
-
-    /**
-     * @brief Core class that manages the entire system
-     *
-     * This class contains the state and other algorithms needed for the MSCKF to work.
-     * We feed in measurements into this class and send them to their respective algorithms.
-     * If we have measurements to propagate or update with, this class will call on our state to do that.
-     */
     class VioManager {
-
 
     public:
 
-        /**
-         * @brief Default constructor, will load all configuration variables
-         * @param params_ Parameters loaded from either ROS or CMDLINE
-         */
         VioManager(VioManagerOptions& params_);
-        
 
-        /**
-         * @brief Feed function for inertial data
-         * @param timestamp Time of the inertial measurement
-         * @param wm Angular velocity
-         * @param am Linear acceleration
-         */
         void feed_measurement_imu(double timestamp, Eigen::Vector3d wm, Eigen::Vector3d am);
 
-
-        /**
-         * @brief Feed function for a single camera
-         * @param timestamp Time that this image was collected
-         * @param img0 Grayscale image
-         * @param cam_id Unique id of what camera the image is from
-         */
         void feed_measurement_monocular(double timestamp, cv::Mat& img0, size_t cam_id);
 
-        /**
-         * @brief Feed function for stereo camera pair
-         * @param timestamp Time that this image was collected
-         * @param img0 Grayscale image
-         * @param img1 Grayscale image
-         * @param cam_id0 Unique id of what camera the image is from
-         * @param cam_id1 Unique id of what camera the image is from
-         */
         void feed_measurement_stereo(double timestamp, cv::Mat& img0, cv::Mat& img1, size_t cam_id0, size_t cam_id1);
 
-        /**
-         * @brief Feed function for a synchronized simulated cameras
-         * @param timestamp Time that this image was collected
-         * @param camids Camera ids that we have simulated measurements for
-         * @param feats Raw uv simulated measurements
-         */
         void feed_measurement_simulation(double timestamp, const std::vector<int> &camids, const std::vector<std::vector<std::pair<size_t,Eigen::VectorXf>>> &feats);
 
-        /**
-         * @brief Given a state, this will initialize our IMU state.
-         * @param imustate State in the MSCKF ordering: [time(sec),q_GtoI,p_IinG,v_IinG,b_gyro,b_accel]
-         */
         void initialize_with_gt(Eigen::Matrix<double,17,1> imustate) {
 
-            // Initialize the system
             state->_imu->set_value(imustate.block(1,0,16,1));
             state->_imu->set_fej(imustate.block(1,0,16,1));
             state->_timestamp = imustate(0,0);
             startup_time = imustate(0,0);
             is_initialized_vio = true;
             zupt_active = false;
+            did_recover_this_frame = false;
             consecutive_lockout_frames = 0;
+            consecutive_blind_frames = 0;
+            consecutive_sparse_visual_frames = 0;
+            consecutive_no_slam_frames = 0;
+            post_blind_reacq_frames = 0;
             last_good_update_time = state->_timestamp;
             last_good_pos = state->_imu->pos();
             last_good_bg = state->_imu->bias_g();
             last_good_ba = state->_imu->bias_a();
+            bias_anchor_bg_ = state->_imu->bias_g();
+            bias_anchor_ba_ = state->_imu->bias_a();
+            stereo_anchor_bank_.reset();
+            pending_anchor_dp_.setZero();
+            pending_anchor_dyaw_ = 0.0;
 
-            // Cleanup any features older then the initialization time
             trackFEATS->get_feature_database()->cleanup_measurements(state->_timestamp);
             if(trackARUCO != nullptr) {
                 trackARUCO->get_feature_database()->cleanup_measurements(state->_timestamp);
             }
 
-            // Print what we init'ed with
             printf(GREEN "[INIT]: INITIALIZED FROM GROUNDTRUTH FILE!!!!!\n" RESET);
             printf(GREEN "[INIT]: orientation = %.4f, %.4f, %.4f, %.4f\n" RESET,state->_imu->quat()(0),state->_imu->quat()(1),state->_imu->quat()(2),state->_imu->quat()(3));
             printf(GREEN "[INIT]: bias gyro = %.4f, %.4f, %.4f\n" RESET,state->_imu->bias_g()(0),state->_imu->bias_g()(1),state->_imu->bias_g()(2));
@@ -141,67 +84,76 @@ namespace ov_msckf {
 
         }
 
-
-        /// If we are initialized or not
         bool initialized() {
             return is_initialized_vio;
         }
 
-        /// Whether Zero-Velocity Update (ZUPT) was triggered on the latest frame
         bool is_zupt_active() const {
             return zupt_active;
         }
 
-        /// Number of sliding-window lockout/outage recoveries triggered so far
         int get_recovery_count() const {
             return recovery_count;
         }
 
-        /// Timestamp that the system was initialized at
+        bool is_recovery_frame() const {
+            return did_recover_this_frame;
+        }
+
+        const std::string& get_last_recovery_reason() const {
+            return last_recovery_reason;
+        }
+        double get_last_recovery_pre_speed() const {
+            return last_recovery_pre_speed;
+        }
+        double get_last_recovery_snap_m() const {
+            return last_recovery_snap_m;
+        }
+
+        int get_anchor_count() const {
+            return static_cast<int>(stereo_anchor_bank_.num_anchors());
+        }
+        int get_pinned_anchor_count() const {
+            return stereo_anchor_bank_.num_pinned_anchors();
+        }
+        int get_anchor_reloc_hits() const {
+            return stereo_anchor_bank_.reloc_hit_count();
+        }
+
         double initialized_time() {
             return startup_time;
         }
 
-        /// Accessor to get the current state
         State* get_state() {
             return state;
         }
 
-        /// Accessor to get the current propagator
         Propagator* get_propagator() {
             return propagator;
         }
 
-        /// Get feature tracker
         TrackBase* get_track_feat() {
             return trackFEATS;
         }
 
-        /// Get aruco feature tracker
         TrackBase* get_track_aruco() {
             return trackARUCO;
         }
 
-        /// Returns 3d features used in the last update in global frame
         std::vector<Eigen::Vector3d> get_good_features_MSCKF() {
             return good_features_MSCKF;
         }
 
-        /// Returns 3d SLAM features in the global frame
         std::vector<Eigen::Vector3d> get_features_SLAM() {
             std::vector<Eigen::Vector3d> slam_feats;
             for (auto &f : state->_features_SLAM) {
                 if((int)f.first <= state->_options.max_aruco_features) continue;
                 if(LandmarkRepresentation::is_relative_representation(f.second->_feat_representation)) {
-                    // Assert that we have an anchor pose for this feature
                     assert(f.second->_anchor_cam_id!=-1);
-                    // Get calibration for our anchor camera
                     Eigen::Matrix<double, 3, 3> R_ItoC = state->_calib_IMUtoCAM.at(f.second->_anchor_cam_id)->Rot();
                     Eigen::Matrix<double, 3, 1> p_IinC = state->_calib_IMUtoCAM.at(f.second->_anchor_cam_id)->pos();
-                    // Anchor pose orientation and position
                     Eigen::Matrix<double,3,3> R_GtoI = state->_clones_IMU.at(f.second->_anchor_clone_timestamp)->Rot();
                     Eigen::Matrix<double,3,1> p_IinG = state->_clones_IMU.at(f.second->_anchor_clone_timestamp)->pos();
-                    // Feature in the global frame
                     slam_feats.push_back(R_GtoI.transpose() * R_ItoC.transpose()*(f.second->get_xyz(false) - p_IinC) + p_IinG);
                 } else {
                     slam_feats.push_back(f.second->get_xyz(false));
@@ -210,21 +162,16 @@ namespace ov_msckf {
             return slam_feats;
         }
 
-        /// Returns 3d ARUCO features in the global frame
         std::vector<Eigen::Vector3d> get_features_ARUCO() {
             std::vector<Eigen::Vector3d> aruco_feats;
             for (auto &f : state->_features_SLAM) {
                 if((int)f.first > state->_options.max_aruco_features) continue;
                 if(LandmarkRepresentation::is_relative_representation(f.second->_feat_representation)) {
-                    // Assert that we have an anchor pose for this feature
                     assert(f.second->_anchor_cam_id!=-1);
-                    // Get calibration for our anchor camera
                     Eigen::Matrix<double, 3, 3> R_ItoC = state->_calib_IMUtoCAM.at(f.second->_anchor_cam_id)->Rot();
                     Eigen::Matrix<double, 3, 1> p_IinC = state->_calib_IMUtoCAM.at(f.second->_anchor_cam_id)->pos();
-                    // Anchor pose orientation and position
                     Eigen::Matrix<double,3,3> R_GtoI = state->_clones_IMU.at(f.second->_anchor_clone_timestamp)->Rot();
                     Eigen::Matrix<double,3,1> p_IinG = state->_clones_IMU.at(f.second->_anchor_clone_timestamp)->pos();
-                    // Feature in the global frame
                     aruco_feats.push_back(R_GtoI.transpose() * R_ItoC.transpose()*(f.second->get_xyz(false) - p_IinC) + p_IinG);
                 } else {
                     aruco_feats.push_back(f.second->get_xyz(false));
@@ -233,75 +180,63 @@ namespace ov_msckf {
             return aruco_feats;
         }
 
-
-
     protected:
 
-
-        /**
-         * @brief This function will try to initialize the state.
-         *
-         * This should call on our initializer and try to init the state.
-         * In the future we should call the structure-from-motion code from here.
-         * This function could also be repurposed to re-initialize the system after failure.         *
-         * @return True if we have successfully initialized
-         */
         bool try_to_initialize();
 
-
-        /**
-         * @brief This will do the propagation and feature updates to the state
-         * @param timestamp The most recent timestamp we have tracked to
-         */
         void do_feature_propagate_update(double timestamp);
 
-        /// Manager parameters
+        void apply_se2_z_gauge_step(const Eigen::Vector3d& step_dp, double step_dyaw);
+
         VioManagerOptions params;
-
-        /// Our master state object :D
         State* state;
-
-        /// Propagator of our state
         Propagator* propagator;
-
-        /// Our sparse feature tracker (klt or descriptor)
         TrackBase* trackFEATS = nullptr;
-
-        /// Our aruoc tracker
         TrackBase* trackARUCO = nullptr;
-
-        /// State initializer
         InertialInitializer* initializer;
-
-        /// Boolean if we are initialized or not
         bool is_initialized_vio = false;
 
-        /// Our MSCKF feature updater
         UpdaterMSCKF* updaterMSCKF;
-
-        /// Our MSCKF feature updater
         UpdaterSLAM* updaterSLAM;
-
-        /// Dual-gated Zero-Velocity updater
         UpdaterZeroVelocity* updaterZUPT = nullptr;
 
-        /// Re-anchors sliding window cleanly if prolonged outage or chi2 lockout occurs
         void recover_sliding_window(double timestamp, const char* reason);
 
-        /// Good features that where used in the last update
+        void seed_klt_with_gyro_prior(double timestamp, const std::vector<size_t>& cam_ids);
+        double last_klt_track_timestamp = -1.0;
+
         std::vector<Eigen::Vector3d> good_features_MSCKF;
 
-        /// Health & ZUPT telemetry state
         bool zupt_active = false;
+        bool did_recover_this_frame = false;
         int recovery_count = 0;
         int consecutive_lockout_frames = 0;
+        int consecutive_blind_frames = 0;
+        int consecutive_sparse_visual_frames = 0;
+        int consecutive_no_slam_frames = 0;
+        int post_blind_reacq_frames = 0;
         double last_good_update_time = -1.0;
         double last_recovery_time = -1.0;
+        double last_recovery_pre_speed = 0.0;
+        double last_recovery_snap_m = 0.0;
+        std::string last_recovery_reason;
         Eigen::Vector3d last_good_pos = Eigen::Vector3d::Zero();
         Eigen::Vector3d last_good_bg = Eigen::Vector3d::Zero();
         Eigen::Vector3d last_good_ba = Eigen::Vector3d::Zero();
 
-        // Timing statistic file and variables
+        /// Calibrated IMU bias reference anchor & Stereo Keyframe Spatial Anchor Bank
+        bool has_bias_anchor_ = false;
+        Eigen::Vector3d bias_anchor_bg_ = Eigen::Vector3d::Zero();
+        Eigen::Vector3d bias_anchor_ba_ = Eigen::Vector3d::Zero();
+        StereoAnchorBank stereo_anchor_bank_;
+        cv::Mat latest_stereo_img0_;
+        cv::Mat latest_stereo_img1_;
+        size_t latest_stereo_cid0_ = 0;
+        size_t latest_stereo_cid1_ = 1;
+        double latest_stereo_ts_ = -1.0;
+        Eigen::Vector3d pending_anchor_dp_ = Eigen::Vector3d::Zero();
+        double pending_anchor_dyaw_ = 0.0;
+
         std::ofstream of_statistics;
 #ifdef CYCLE_COUNT_BENCH
         uint64_t rT1, rT2, rT3, rT4, rT5, rT6, rT7;
@@ -313,19 +248,12 @@ namespace ov_msckf {
         double total_filter_time;
         double total_frame_time;
 
-        // Track how much distance we have traveled
         double timelastupdate = -1;
         double distance = 0;
-
-        // Startup time of the filter
         double startup_time = -1;
-
 
     };
 
-
 }
-
-
 
 #endif //OV_MSCKF_VIOMANAGER_H

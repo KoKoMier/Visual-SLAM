@@ -1,10 +1,10 @@
 # Build directories & binaries
-cmake-build-debug/
-build/
-Build/
-build_win/
-build-riscv/
-drops/
+/cmake-build-debug/
+/build/
+/Build/
+/build_win/
+/build-riscv/
+/drops/
 *.so
 *.dll
 *.exe
@@ -20,25 +20,32 @@ drops/
 .DS_Store
 Thumbs.db
 
-# Large local SDKs, raw calibration images & runtime logs
-3rdparty/opencv-mingw64/
-3rdparty/eigen3/
-calib_data/
-data/
-doxgen_generated/
+# Large local SDKs, root-level scratch data & runtime logs
+/3rdparty/opencv-mingw64/
+/3rdparty/eigen3/
+/calib_data/
+/data/
+/doxgen_generated/
 ov_msckf_timing.txt
+*.log
 log.txt
 log-riscv.txt
 
 # Keep lightweight sim trajectories, ignore >100MB benchmark CSV dumps
-ov_data/euroc_mav/
-ov_data/tum_vi/
-ov_data/uzh_fpv/
+/ov_data/euroc_mav/
+/ov_data/tum_vi/
+/ov_data/uzh_fpv/
 
-# Ignore raw per-run blackbox CSV logs, keep comparison figure
-outputs/blackbox_logs/run_*/
-outputs/blackbox_logs/history_index.jsonl
-outputs/blackbox_logs/comparison_summary.json
+# Exclude all runtime logs & outputs
+/outputs/
+
+# Track EuRoC_MH_01_easy and only the two selected recorded datasets (104927 & 122056)
+/datasets/recorded/*
+!/datasets/recorded/latest_recording.txt
+!/datasets/recorded/rec_20261220_104927_stereo_imu
+!/datasets/recorded/rec_20261220_104927_stereo_imu/**
+!/datasets/recorded/rec_20261220_122056_stereo_imu
+!/datasets/recorded/rec_20261220_122056_stereo_imu/**
 
 # Python cache
 __pycache__/

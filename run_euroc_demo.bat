@@ -1,4 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
-"%~dp0build_win\ov_msckf\run_openvins_win.exe" --mode euroc --path "C:\Users\14163\Desktop\视觉slam\data\EuRoC_MH_01_easy\mav0" %*
+set "PATH=C:\msys64\ucrt64\bin;%PATH%"
+cmake --build "%~dp0build_win" --target run_openvins_win --parallel 8
+if errorlevel 1 exit /b 1
+"%~dp0build_win\ov_msckf\run_openvins_win.exe" --mode euroc --path "%~dp0datasets\EuRoC_MH_01_easy\mav0" %*

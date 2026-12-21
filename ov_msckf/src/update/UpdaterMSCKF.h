@@ -64,7 +64,7 @@ namespace ov_msckf {
          * @param options Updater options (include measurement noise value)
          * @param feat_init_options Feature initializer options
          */
-        UpdaterMSCKF(UpdaterOptions &options, FeatureInitializerOptions &feat_init_options) : _options(options) {
+        UpdaterMSCKF(UpdaterOptions &options, FeatureInitializerOptions &feat_init_options) : _options(options), _featinit_opts_cached(feat_init_options) {
 
             // Save our raw pixel noise squared
             _options.sigma_pix_sq = std::pow(_options.sigma_pix,2);
@@ -90,6 +90,17 @@ namespace ov_msckf {
          */
         void update(State *state, std::vector<Feature*>& feature_vec);
 
+        UpdaterOptions get_options() const { return _options; }
+        FeatureInitializerOptions get_featinit_options() const { return _featinit_opts_cached; }
+        void set_featinit_options(const FeatureInitializerOptions &fopts) {
+            _featinit_opts_cached = fopts;
+            delete initializer_feat;
+            initializer_feat = new FeatureInitializer(_featinit_opts_cached);
+        }
+        void set_options(const UpdaterOptions &opts) {
+            _options = opts;
+            _options.sigma_pix_sq = std::pow(_options.sigma_pix, 2);
+        }
 
 
     protected:
@@ -97,6 +108,7 @@ namespace ov_msckf {
 
         /// Options used during update
         UpdaterOptions _options;
+        FeatureInitializerOptions _featinit_opts_cached;
 
         /// Feature initializer class object
         FeatureInitializer* initializer_feat;

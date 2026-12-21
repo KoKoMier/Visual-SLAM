@@ -19,11 +19,82 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "TrackKLT.h"
+#include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
 #include "tracyHelper.h"
 
 using namespace ov_core;
+
+
+void TrackKLT::apply_rotation_prior_seed(size_t cam_id, int img_w, int img_h,
+                                         const std::vector<cv::KeyPoint> &pts_prev,
+                                         std::vector<cv::KeyPoint> &pts_seed_out) {
+    pts_seed_out = pts_prev;
+    Eigen::Matrix3d R_prior = Eigen::Matrix3d::Identity();
+    bool use_prior = false;
+    {
+        std::unique_lock<std::mutex> lck(mtx_rot_prior);
+        auto it = has_rot_prior.find(cam_id);
+        if (it != has_rot_prior.end() && it->second) {
+            R_prior = rot_prior_Cprev_to_Ccurr[cam_id];
+            it->second = false;
+            use_prior = true;
+        }
+    }
+    if (!use_prior || pts_prev.empty()) return;
+    if (camera_k_OPENCV.find(cam_id) == camera_k_OPENCV.end() ||
+        camera_d_OPENCV.find(cam_id) == camera_d_OPENCV.end()) {
+        return;
+    }
+
+    // Only spend work warping if inter-frame rotation exceeds ~0.4 deg
+    const double cos_ang = std::clamp((R_prior.trace() - 1.0) * 0.5, -1.0, 1.0);
+    if (cos_ang > 0.999975) return;
+
+    const cv::Matx33d &K = camera_k_OPENCV.at(cam_id);
+    const cv::Vec4d &D = camera_d_OPENCV.at(cam_id);
+    const bool is_fisheye = (camera_fisheye.find(cam_id) != camera_fisheye.end()) && camera_fisheye.at(cam_id);
+
+    for (size_t i = 0; i < pts_prev.size(); ++i) {
+        cv::Point2f un = undistort_point(pts_prev[i].pt, cam_id);
+        Eigen::Vector3d ray_curr = R_prior * Eigen::Vector3d(un.x, un.y, 1.0);
+        if (ray_curr.z() <= 0.20) {
+            pts_seed_out[i].pt = cv::Point2f(-100.0f, -100.0f);
+            continue;
+        }
+        const double xn = ray_curr.x() / ray_curr.z();
+        const double yn = ray_curr.y() / ray_curr.z();
+
+        double xd = xn, yd = yn;
+        if (is_fisheye) {
+            const double r = std::sqrt(xn * xn + yn * yn);
+            if (r > 1e-8) {
+                const double th = std::atan(r);
+                const double th2 = th * th;
+                const double thd = th * (1.0 + D(0) * th2 + D(1) * th2 * th2 + D(2) * th2 * th2 * th2 + D(3) * th2 * th2 * th2 * th2);
+                xd = (thd / r) * xn;
+                yd = (thd / r) * yn;
+            }
+        } else {
+            const double r2 = xn * xn + yn * yn;
+            const double r4 = r2 * r2;
+            const double radial = 1.0 + D(0) * r2 + D(1) * r4;
+            xd = xn * radial + 2.0 * D(2) * xn * yn + D(3) * (r2 + 2.0 * xn * xn);
+            yd = yn * radial + D(2) * (r2 + 2.0 * yn * yn) + 2.0 * D(3) * xn * yn;
+        }
+        const float u_pred = static_cast<float>(K(0, 0) * xd + K(0, 2));
+        const float v_pred = static_cast<float>(K(1, 1) * yd + K(1, 2));
+        if (u_pred >= 2.0f && u_pred < static_cast<float>(img_w - 2) &&
+            v_pred >= 2.0f && v_pred < static_cast<float>(img_h - 2)) {
+            pts_seed_out[i].pt = cv::Point2f(u_pred, v_pred);
+        } else if (u_pred < -12.0f || u_pred > static_cast<float>(img_w + 12) ||
+                   v_pred < -12.0f || v_pred > static_cast<float>(img_h + 12)) {
+            // Pre-reject features that physically rotated out of camera FoV so they never match interior corners & corrupt RANSAC
+            pts_seed_out[i].pt = cv::Point2f(-100.0f, -100.0f);
+        }
+    }
+}
 
 
 void TrackKLT::feed_monocular(double timestamp, cv::Mat &img, size_t cam_id) {
@@ -35,8 +106,13 @@ void TrackKLT::feed_monocular(double timestamp, cv::Mat &img, size_t cam_id) {
     // Lock this data feed for this camera
     std::unique_lock<std::mutex> lck(mtx_feeds.at(cam_id));
 
-    // Histogram equalize
-    cv::equalizeHist(img, img);
+    // Adaptive CLAHE contrast normalization (caps noise amplification on flat indoor walls/desks)
+    {
+        cv::Mat img_clahe;
+        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.5, cv::Size(8, 8));
+        clahe->apply(img, img_clahe);
+        img = img_clahe;
+    }
 
     // Extract the new image pyramid
     std::vector<cv::Mat> imgpyr;
@@ -65,9 +141,10 @@ void TrackKLT::feed_monocular(double timestamp, cv::Mat &img, size_t cam_id) {
     // Debug
     //printf("current points = %d,%d\n",(int)pts_left_last.size(),(int)pts_right_last.size());
 
-    // Our return success masks, and predicted new features
+    // Our return success masks, and gyro-predicted new features
     std::vector<uchar> mask_ll;
-    std::vector<cv::KeyPoint> pts_left_new = pts_last[cam_id];
+    std::vector<cv::KeyPoint> pts_left_new;
+    apply_rotation_prior_seed(cam_id, img.cols, img.rows, pts_last[cam_id], pts_left_new);
 
     // Lets track temporally
     perform_matching(img_pyramid_last[cam_id],imgpyr,pts_last[cam_id],pts_left_new,cam_id,cam_id,mask_ll);
@@ -145,9 +222,15 @@ void TrackKLT::feed_stereo(double timestamp, cv::Mat &img_leftin, cv::Mat &img_r
 
     cv::Mat img_left, img_right;
 {
-    __ZoneScopedN("cv::equalizeHist");
-    std::thread t_lhe([&]() { cv::equalizeHist(img_leftin, img_left); });
-    std::thread t_rhe([&]() { cv::equalizeHist(img_rightin, img_right); });
+    __ZoneScopedN("cv::CLAHE");
+    std::thread t_lhe([&]() {
+        cv::Ptr<cv::CLAHE> clahe_l = cv::createCLAHE(2.5, cv::Size(8, 8));
+        clahe_l->apply(img_leftin, img_left);
+    });
+    std::thread t_rhe([&]() {
+        cv::Ptr<cv::CLAHE> clahe_r = cv::createCLAHE(2.5, cv::Size(8, 8));
+        clahe_r->apply(img_rightin, img_right);
+    });
     t_lhe.join();
     t_rhe.join();
 }
@@ -194,10 +277,11 @@ void TrackKLT::feed_stereo(double timestamp, cv::Mat &img_leftin, cv::Mat &img_r
     //===================================================================================
     //===================================================================================
 
-    // Our return success masks, and predicted new features
+    // Our return success masks, and gyro-predicted new features
     std::vector<uchar> mask_ll, mask_rr;
-    std::vector<cv::KeyPoint> pts_left_new = pts_last[cam_id_left];
-    std::vector<cv::KeyPoint> pts_right_new = pts_last[cam_id_right];
+    std::vector<cv::KeyPoint> pts_left_new, pts_right_new;
+    apply_rotation_prior_seed(cam_id_left, img_left.cols, img_left.rows, pts_last[cam_id_left], pts_left_new);
+    apply_rotation_prior_seed(cam_id_right, img_right.cols, img_right.rows, pts_last[cam_id_right], pts_right_new);
 
 {
     __ZoneScopedN("TrackKLT::perform_matching");
@@ -519,12 +603,14 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
         if(!pts0_new.empty()) {
 
             // Do our KLT tracking from the left to the right frame of reference
-            // Note: we have a pretty big window size here since our projection might be bad
-            // Note: but this might cause failure in cases of repeated textures (eg. checkerboard)
-            std::vector<uchar> mask;
-            std::vector<float> error;
-            cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 15, 0.01);
+            // Followed by bidirectional right->left verification to reject motion-blurred / periodic false stereo matches
+            std::vector<uchar> mask, mask_back;
+            std::vector<float> error, error_back;
+            cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 24, 0.01);
             cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0_new, pts1_new, mask, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
+
+            std::vector<cv::Point2f> pts0_back = pts0_new;
+            cv::calcOpticalFlowPyrLK(img1pyr, img0pyr, pts1_new, pts0_back, mask_back, error_back, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
             // Loop through and record only ones that are valid
             for(size_t i=0; i<pts0_new.size(); i++) {
@@ -532,11 +618,12 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
                 // Check that our tracks are in bounds
                 bool outof_bounds_0 = (pts0_new.at(i).x < 0 || pts0_new.at(i).y < 0 || pts0_new.at(i).x >= img0pyr.at(0).cols || pts0_new.at(i).y >= img0pyr.at(0).rows);
                 bool outof_bounds_1 = (pts1_new.at(i).x < 0 || pts1_new.at(i).y < 0 || pts1_new.at(i).x >= img1pyr.at(0).cols || pts1_new.at(i).y >= img1pyr.at(0).rows);
+                bool fb_consistent = (i < mask_back.size() && mask_back[i] == 1 &&
+                                      cv::norm(pts0_back.at(i) - pts0_new.at(i)) <= 1.8f);
 
-                // If this is not already in the right image, then we should treat it as a stereo
+                // If this is not already in the right image and passes bidirectional stereo consistency, treat it as stereo
                 // Otherwise we will treat this as just a monocular track of the feature
-                // TODO: we should check to see if we can combine this new feature and the one in the right
-                if(!outof_bounds_0 && mask[i] == 1 && !outof_bounds_1 && !(grid_2d_1((int)(pts1_new.at(i).y/min_px_dist),(int)(pts1_new.at(i).x/min_px_dist)) == 1)) {
+                if(!outof_bounds_0 && mask[i] == 1 && fb_consistent && !outof_bounds_1 && !(grid_2d_1((int)(pts1_new.at(i).y/min_px_dist),(int)(pts1_new.at(i).x/min_px_dist)) == 1)) {
                     // update the uv coordinates
                     kpts0_new.at(i).pt = pts0_new.at(i);
                     kpts1_new.at(i).pt = pts1_new.at(i);
@@ -619,7 +706,7 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat>& img0pyr, const std::
     // Now do KLT tracking to get the valid new points
     std::vector<uchar> mask_klt;
     std::vector<float> error;
-    cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 15, 0.01);
+    cv::TermCriteria term_crit = cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 24, 0.01);
     cv::calcOpticalFlowPyrLK(img0pyr, img1pyr, pts0, pts1, mask_klt, error, win_size, pyr_levels, term_crit, cv::OPTFLOW_USE_INITIAL_FLOW);
 
 
@@ -636,7 +723,7 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat>& img0pyr, const std::
     double max_focallength_img0 = std::max(camera_k_OPENCV.at(id0)(0,0),camera_k_OPENCV.at(id0)(1,1));
     double max_focallength_img1 = std::max(camera_k_OPENCV.at(id1)(0,0),camera_k_OPENCV.at(id1)(1,1));
     double max_focallength = std::max(max_focallength_img0,max_focallength_img1);
-    cv::findFundamentalMat(pts0_n, pts1_n, cv::FM_RANSAC, 1/max_focallength, 0.999, mask_rsc);
+    cv::findFundamentalMat(pts0_n, pts1_n, cv::FM_RANSAC, ransac_thresh_px / max_focallength, 0.999, mask_rsc);
 
     // Loop through and record only ones that are valid
     for(size_t i=0; i<mask_klt.size(); i++) {

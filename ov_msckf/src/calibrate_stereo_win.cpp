@@ -22,6 +22,7 @@
 #include <opencv2/videoio.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/calib3d.hpp>
+#include <opencv2/objdetect.hpp>
 
 #ifndef CV_PI
 #define CV_PI 3.1415926535897932384626433832795
@@ -714,12 +715,25 @@ int main(int argc, char** argv) {
         return D.reshape(1, 1).at<double>(0, idx);
     };
 
-    cv::Mat intr0 = (cv::Mat_<double>(1, 8) <<
-        K0.at<double>(0, 0), K0.at<double>(1, 1), K0.at<double>(0, 2), K0.at<double>(1, 2),
-        d_at(D0, 0), d_at(D0, 1), d_at(D0, 2), d_at(D0, 3));
-    cv::Mat intr1 = (cv::Mat_<double>(1, 8) <<
-        K1.at<double>(0, 0), K1.at<double>(1, 1), K1.at<double>(0, 2), K1.at<double>(1, 2),
-        d_at(D1, 0), d_at(D1, 1), d_at(D1, 2), d_at(D1, 3));
+    cv::Mat intr0(1, 8, CV_64F);
+    intr0.at<double>(0, 0) = K0.at<double>(0, 0);
+    intr0.at<double>(0, 1) = K0.at<double>(1, 1);
+    intr0.at<double>(0, 2) = K0.at<double>(0, 2);
+    intr0.at<double>(0, 3) = K0.at<double>(1, 2);
+    intr0.at<double>(0, 4) = d_at(D0, 0);
+    intr0.at<double>(0, 5) = d_at(D0, 1);
+    intr0.at<double>(0, 6) = d_at(D0, 2);
+    intr0.at<double>(0, 7) = d_at(D0, 3);
+
+    cv::Mat intr1(1, 8, CV_64F);
+    intr1.at<double>(0, 0) = K1.at<double>(0, 0);
+    intr1.at<double>(0, 1) = K1.at<double>(1, 1);
+    intr1.at<double>(0, 2) = K1.at<double>(0, 2);
+    intr1.at<double>(0, 3) = K1.at<double>(1, 2);
+    intr1.at<double>(0, 4) = d_at(D1, 0);
+    intr1.at<double>(0, 5) = d_at(D1, 1);
+    intr1.at<double>(0, 6) = d_at(D1, 2);
+    intr1.at<double>(0, 7) = d_at(D1, 3);
 
     {
         cv::FileStorage fs(out_yaml, cv::FileStorage::WRITE);

@@ -100,8 +100,22 @@ namespace ov_core {
          * @param[out] p_I0inG Position at initialization
          * @return True if we have successfully initialized our system
          */
+        /**
+         * @brief Configure offline-calibrated IMU bias priors for warm-starting cold initialization
+         */
+        void set_bias_priors(const Eigen::Vector3d &bg_prior, const Eigen::Vector3d &ba_prior, bool has_prior = true) {
+            _bg_prior = bg_prior;
+            _ba_prior = ba_prior;
+            _has_bias_prior = has_prior;
+        }
+
+        void set_allow_stationary_init(bool allow) {
+            _allow_stationary_init = allow;
+        }
+
         bool initialize_with_imu(double &time0, Eigen::Matrix<double,4,1> &q_GtoI0, Eigen::Matrix<double,3,1> &b_w0,
-                                 Eigen::Matrix<double,3,1> &v_I0inG, Eigen::Matrix<double,3,1> &b_a0, Eigen::Matrix<double,3,1> &p_I0inG);
+                                 Eigen::Matrix<double,3,1> &v_I0inG, Eigen::Matrix<double,3,1> &b_a0, Eigen::Matrix<double,3,1> &p_I0inG,
+                                 bool *out_is_dynamic = nullptr);
 
 
     protected:
@@ -114,6 +128,12 @@ namespace ov_core {
 
         /// Variance threshold on our acceleration to be classified as moving
         double _imu_excite_threshold;
+
+        /// Optional offline-calibrated IMU bias priors (rad/s, m/s^2) & stereo stationary init toggle
+        bool _has_bias_prior = false;
+        bool _allow_stationary_init = false;
+        Eigen::Vector3d _bg_prior = Eigen::Vector3d::Zero();
+        Eigen::Vector3d _ba_prior = Eigen::Vector3d::Zero();
 
         /// Our history of IMU messages (time, angular, linear)
         std::vector<IMUDATA> imu_data;

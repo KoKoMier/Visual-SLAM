@@ -578,19 +578,21 @@ void StateHelper::augment_clone(State *state, Eigen::Matrix<double, 3, 1> last_w
     // Logic is based on Mingyang Li and Anastasios I. Mourikis paper:
     // http://journals.sagepub.com/doi/pdf/10.1177/0278364913515286
     if (state->_options.do_calib_camera_timeoffset) {
-        // Jacobian to augment by
-        Eigen::Matrix<double, 6, 1> dnc_dt = Eigen::MatrixXd::Zero(6, 1);
-        dnc_dt.block(0, 0, 3, 1) = last_w;
-        dnc_dt.block(3, 0, 3, 1) = state->_imu->vel();
-        // Augment covariance with time offset Jacobian
-        state->_Cov.block(0, pose->id(), state->_Cov.rows(), 6) +=
-                state->_Cov.block(0, state->_calib_dt_CAMtoIMU->id(), state->_Cov.rows(), 1) * dnc_dt.transpose();
-        state->_Cov.block(pose->id(), 0, 6, state->_Cov.rows()) +=
-                dnc_dt * state->_Cov.block(state->_calib_dt_CAMtoIMU->id(), 0, 1, state->_Cov.rows());
-        state->_Cov.block(pose->id(), pose->id(), 6, 6) +=
-                dnc_dt * state->_Cov(state->_calib_dt_CAMtoIMU->id(), state->_calib_dt_CAMtoIMU->id()) * dnc_dt.transpose();
+        // Skip spurious time-offset cross-covariance injection inside IMU gyro deadzone / stillness
+        if (last_w.norm() >= 0.22 || state->_imu->vel().norm() >= 0.35) {
+            // Jacobian to augment by
+            Eigen::Matrix<double, 6, 1> dnc_dt = Eigen::MatrixXd::Zero(6, 1);
+            dnc_dt.block(0, 0, 3, 1) = last_w;
+            dnc_dt.block(3, 0, 3, 1) = state->_imu->vel();
+            // Augment covariance with time offset Jacobian
+            state->_Cov.block(0, pose->id(), state->_Cov.rows(), 6) +=
+                    state->_Cov.block(0, state->_calib_dt_CAMtoIMU->id(), state->_Cov.rows(), 1) * dnc_dt.transpose();
+            state->_Cov.block(pose->id(), 0, 6, state->_Cov.rows()) +=
+                    dnc_dt * state->_Cov.block(state->_calib_dt_CAMtoIMU->id(), 0, 1, state->_Cov.rows());
+            state->_Cov.block(pose->id(), pose->id(), 6, 6) +=
+                    dnc_dt * state->_Cov(state->_calib_dt_CAMtoIMU->id(), state->_calib_dt_CAMtoIMU->id()) * dnc_dt.transpose();
+        }
     }
-
 }
 
 void StateHelper::reset_sliding_window_and_imu_cov(

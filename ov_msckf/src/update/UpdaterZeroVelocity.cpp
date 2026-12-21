@@ -57,6 +57,7 @@ bool UpdaterZeroVelocity::try_update(
     }
 
     const bool has_visual_flow = static_cast<int>(flow_px.size()) >= _options.min_visual_tracks;
+    bool strong_visual_stillness = false;
     if (has_visual_flow) {
         std::sort(flow_px.begin(), flow_px.end());
         const double med_px = flow_px[flow_px.size() / 2];
@@ -64,6 +65,12 @@ bool UpdaterZeroVelocity::try_update(
         if (med_px > _options.max_median_disparity_px || p75_px > _options.max_p75_disparity_px) {
             return false;
         }
+        const double strong_med_lim = std::max(0.38, 0.85 * _options.max_median_disparity_px);
+        const double strong_p75_lim = std::max(0.65, 0.88 * _options.max_p75_disparity_px);
+        strong_visual_stillness =
+            (static_cast<int>(flow_px.size()) >= std::max(16, _options.min_visual_tracks * 2)) &&
+            (med_px <= strong_med_lim) &&
+            (p75_px <= strong_p75_lim);
     }
 
     // 2. Inertial Stillness Gate over recent IMU window
@@ -78,8 +85,10 @@ bool UpdaterZeroVelocity::try_update(
     Eigen::Vector3d a_sum = Eigen::Vector3d::Zero();
     std::vector<Eigen::Vector3d> win_w;
     std::vector<Eigen::Vector3d> win_a;
+    std::vector<double> w_corr_vec;
     win_w.reserve(64);
     win_a.reserve(64);
+    w_corr_vec.reserve(64);
 
     const Eigen::Vector3d bg_est = state->_imu->bias_g();
     const Eigen::Vector3d ba_est = state->_imu->bias_a();
@@ -93,6 +102,7 @@ bool UpdaterZeroVelocity::try_update(
         w_sum += it->wm;
         a_sum += it->am;
         double w_corr = (it->wm - bg_est).norm();
+        w_corr_vec.push_back(w_corr);
         if (w_corr > max_w_corr) max_w_corr = w_corr;
     }
 
@@ -100,6 +110,10 @@ bool UpdaterZeroVelocity::try_update(
     if (static_cast<int>(win_w.size()) < min_imu_samples) {
         return false;
     }
+
+    std::sort(w_corr_vec.begin(), w_corr_vec.end());
+    const size_t idx_p90 = std::min(w_corr_vec.size() - 1, (w_corr_vec.size() * 9) / 10);
+    const double p90_w_corr = w_corr_vec[idx_p90];
 
     const double inv_n = 1.0 / static_cast<double>(win_w.size());
     const Eigen::Vector3d w_mean = w_sum * inv_n;
@@ -120,14 +134,22 @@ bool UpdaterZeroVelocity::try_update(
     const double w_mean_corr = (w_mean - bg_est).norm();
     const double grav_err = std::abs((a_mean - ba_est).norm() - _gravity_mag);
 
-    // Apply tighter IMU thresholds when visual texture is absent (blank wall)
+    // Apply tighter IMU thresholds on blank walls, and 90th-percentile spike tolerance when strong sub-pixel visual lock confirms stillness
     const double lim_w_mean = has_visual_flow ? _options.max_gyro_mean_rad_s : (_options.max_gyro_mean_rad_s * 0.78);
-    const double lim_w_std  = has_visual_flow ? _options.max_gyro_std_rad_s  : (_options.max_gyro_std_rad_s * 0.72);
-    const double lim_a_std  = has_visual_flow ? _options.max_accel_std_mps2  : (_options.max_accel_std_mps2 * 0.70);
+    const double lim_w_std  = strong_visual_stillness ? (_options.max_gyro_std_rad_s * 1.45)
+                             : (has_visual_flow ? _options.max_gyro_std_rad_s : (_options.max_gyro_std_rad_s * 0.72));
+    const double lim_a_std  = strong_visual_stillness ? (_options.max_accel_std_mps2 * 1.35)
+                             : (has_visual_flow ? _options.max_accel_std_mps2 : (_options.max_accel_std_mps2 * 0.70));
     const double lim_g_err  = has_visual_flow ? _options.max_gravity_err_mps2 : (_options.max_gravity_err_mps2 * 0.80);
 
+    const bool gyro_peak_exceeded = strong_visual_stillness
+        ? (p90_w_corr > 2.2 * lim_w_mean || max_w_corr > 4.5 * lim_w_mean)
+        : (has_visual_flow
+            ? (p90_w_corr > 2.0 * lim_w_mean || max_w_corr > 3.2 * lim_w_mean)
+            : (max_w_corr > 2.0 * lim_w_mean));
+
     if (w_mean_corr > lim_w_mean ||
-        max_w_corr > 2.0 * lim_w_mean ||
+        gyro_peak_exceeded ||
         w_std_3d > lim_w_std ||
         a_std_3d > lim_a_std ||
         grav_err > lim_g_err) {

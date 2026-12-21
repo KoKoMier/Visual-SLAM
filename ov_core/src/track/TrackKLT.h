@@ -77,6 +77,31 @@ namespace ov_core {
          */
         void feed_stereo(double timestamp, cv::Mat &img_left, cv::Mat &img_right, size_t cam_id_left, size_t cam_id_right) override;
 
+        /**
+         * @brief Configure optical-flow pyramid levels, patch window size (odd >= 7), and RANSAC pixel threshold
+         */
+        void set_klt_window_and_levels(int levels, int win_px, double ransac_px = 1.0) {
+            if (levels >= 1 && levels <= 6) {
+                pyr_levels = levels;
+            }
+            if (win_px >= 7) {
+                int odd_px = (win_px % 2 == 1) ? win_px : (win_px + 1);
+                win_size = cv::Size(odd_px, odd_px);
+            }
+            if (ransac_px >= 0.5 && ransac_px <= 8.0) {
+                ransac_thresh_px = ransac_px;
+            }
+        }
+
+        /**
+         * @brief Provide gyro-integrated inter-frame camera rotation R_Cprev_to_Ccurr to seed KLT optical flow during fast turns
+         */
+        void set_interframe_rotation_prior(size_t cam_id, const Eigen::Matrix3d &R_Cprev_to_Ccurr) {
+            std::unique_lock<std::mutex> lck(mtx_rot_prior);
+            rot_prior_Cprev_to_Ccurr[cam_id] = R_Cprev_to_Ccurr;
+            has_rot_prior[cam_id] = true;
+        }
+
 
     protected:
 
@@ -143,9 +168,19 @@ namespace ov_core {
         // Minimum pixel distance to be "far away enough" to be a different extracted feature
         int min_px_dist;
 
-        // How many pyramid levels to track on and the window size to reduce by
+        // How many pyramid levels to track on, window size, and RANSAC epipolar threshold (pixels)
         int pyr_levels = 4;
         cv::Size win_size = cv::Size(15, 15);
+        double ransac_thresh_px = 1.0;
+
+        // Optional gyro-integrated inter-frame camera rotation prior for fast-turn KLT flow seeding
+        std::mutex mtx_rot_prior;
+        std::unordered_map<size_t, Eigen::Matrix3d> rot_prior_Cprev_to_Ccurr;
+        std::unordered_map<size_t, bool> has_rot_prior;
+
+        void apply_rotation_prior_seed(size_t cam_id, int img_w, int img_h,
+                                       const std::vector<cv::KeyPoint> &pts_prev,
+                                       std::vector<cv::KeyPoint> &pts_seed_out);
 
         // Last set of image pyramids
         std::map<size_t, std::vector<cv::Mat>> img_pyramid_last;

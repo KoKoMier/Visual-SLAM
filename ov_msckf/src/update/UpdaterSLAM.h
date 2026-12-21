@@ -111,6 +111,11 @@ namespace ov_msckf {
          */
         void change_anchors(State *state);
 
+        UpdaterOptions get_slam_options() const { return _options_slam; }
+        void set_slam_options(const UpdaterOptions &opts) {
+            _options_slam = opts;
+            _options_slam.sigma_pix_sq = std::pow(_options_slam.sigma_pix, 2);
+        }
 
 
     protected:

@@ -1,9 +1,11 @@
 /*
- * Native Windows & Linux (RK3566) ROS-Free OpenVINS Runner & Visualizer
+ * Native Windows & Linux (RK3566) ROS-Free OpenVINS Runner, Recorder & Offline Replayer
  * Modes:
- *   1. --mode sim    [--mono] [--max_frames N] [--headless]
- *   2. --mode euroc  --path <mav0_dir> [--mono] [--max_frames N] [--headless]
- *   3. --mode live   [--cam 0] [--imu COM6] [--baud 115200] [--mono | --stereo] [--headless]
+ *   1. --mode sim     [--mono] [--max_frames N] [--headless]
+ *   2. --mode euroc   --path <mav0_dir> [--mono] [--max_frames N] [--headless]
+ *   3. --mode live    [--cam 1] [--imu COM5] [--baud 115200] [--record] [--record_dir <dir>] [--duration <sec>]
+ *   4. --mode record  [--cam 1] [--imu COM5] [--baud 115200] [--record_dir <dir>] [--duration <sec>]
+ *   5. --mode replay  [--path <recorded_dir>] [--realtime | --fast] [--speed <factor>]
  */
 
 #ifdef _WIN32
@@ -21,6 +23,7 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
 #include <opencv2/videoio.hpp>
+#include <opencv2/videoio/registry.hpp>
 #include <opencv2/imgcodecs.hpp>
 
 #include <Eigen/Dense>
@@ -30,8 +33,10 @@
 #include "utils/dataset_reader.h"
 #include "utils/quat_ops.h"
 #include "utils/OpenVinsBlackbox.h"
+#include "utils/LiveDatasetRecorder.h"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -77,10 +82,13 @@ public:
         t0_ = std::chrono::steady_clock::now();
 
 #ifdef _WIN32
-        auto open_serial_win = [](const std::string& c, int baud) -> HANDLE {
+        auto open_serial_win = [](const std::string& c, int baud, DWORD* out_err = nullptr) -> HANDLE {
             std::string dev = "\\\\.\\" + c;
             HANDLE h = CreateFileA(dev.c_str(), GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-            if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+            if (h == INVALID_HANDLE_VALUE) {
+                if (out_err) *out_err = GetLastError();
+                return INVALID_HANDLE_VALUE;
+            }
             DCB dcb{};
             dcb.DCBlength = sizeof(dcb);
             if (GetCommState(h, &dcb)) {
@@ -89,6 +97,8 @@ public:
                 dcb.StopBits = ONESTOPBIT;
                 dcb.Parity = NOPARITY;
                 dcb.fBinary = TRUE;
+                dcb.fDtrControl = DTR_CONTROL_ENABLE;
+                dcb.fRtsControl = RTS_CONTROL_ENABLE;
                 SetCommState(h, &dcb);
             }
             COMMTIMEOUTS to = {MAXDWORD, MAXDWORD, 4, 0, 10};
@@ -98,7 +108,7 @@ public:
             return h;
         };
 
-        auto has_valid_witmotion = [](HANDLE h, int wait_ms) -> bool {
+        auto has_valid_witmotion = [](HANDLE h, int wait_ms, size_t* out_bytes = nullptr) -> bool {
             std::vector<uint8_t> buf;
             buf.reserve(512);
             uint8_t chunk[128];
@@ -109,6 +119,7 @@ public:
                 DWORD nr = 0;
                 if (ReadFile(h, chunk, sizeof(chunk), &nr, NULL) && nr > 0) {
                     buf.insert(buf.end(), chunk, chunk + nr);
+                    if (out_bytes) *out_bytes = buf.size();
                     size_t i = 0;
                     while (i + 11 <= buf.size()) {
                         if (buf[i] != 0x55) { i++; continue; }
@@ -127,6 +138,7 @@ public:
                     Sleep(5);
                 }
             }
+            if (out_bytes) *out_bytes = buf.size();
             return false;
         };
 
@@ -135,47 +147,93 @@ public:
         const uint8_t baud115k_cmd[5] = {0xFF, 0xAA, 0x04, 0x06, 0x00};
         const uint8_t save_cmd[5]     = {0xFF, 0xAA, 0x00, 0x00, 0x00};
 
-        std::vector<std::string> raw_cands = {port_, "COM5", "COM6", "COM4", "COM3", "COM7", "COM8"};
+        DWORD is_appcontainer = 0, tok_ret = 0;
+        HANDLE h_tok = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &h_tok)) {
+            GetTokenInformation(h_tok, TokenIsAppContainer, &is_appcontainer, sizeof(is_appcontainer), &tok_ret);
+            CloseHandle(h_tok);
+        }
+        if (is_appcontainer) {
+            std::printf("[OpenVINS-Win] Process is running inside Windows AppContainer sandbox (TokenIsAppContainer=1).\n");
+            std::fflush(stdout);
+        }
+
+        std::vector<std::string> os_ports;
+        DWORD dos_len = 0, qdd_err = 0;
+        for (size_t bsz : {size_t(131072), size_t(524288), size_t(2097152)}) {
+            std::vector<char> dos_buf(bsz, '\0');
+            dos_len = QueryDosDeviceA(NULL, dos_buf.data(), static_cast<DWORD>(dos_buf.size()));
+            if (dos_len > 0) {
+                const char* p = dos_buf.data();
+                while (*p != '\0') {
+                    std::string name(p);
+                    if (name.size() >= 4 && name.rfind("COM", 0) == 0 && std::isdigit(static_cast<unsigned char>(name[3]))) {
+                        os_ports.push_back(name);
+                    }
+                    p += name.size() + 1;
+                }
+                break;
+            }
+            qdd_err = GetLastError();
+            if (qdd_err != ERROR_INSUFFICIENT_BUFFER) break;
+        }
+
         std::vector<std::string> cands;
-        for (const auto& c : raw_cands) {
-            if (c.empty() || c[0] == '/') continue;
+        auto add_cand = [&](const std::string& c) {
+            if (c.empty() || c[0] == '/') return;
+            for (const auto& s : cands) if (s == c) return;
+            cands.push_back(c);
+        };
+        if (!os_ports.empty()) {
+            std::printf("[OpenVINS-Win] Active OS serial ports detected:");
+            for (const auto& op : os_ports) std::printf(" %s", op.c_str());
+            std::printf("\n");
+            std::fflush(stdout);
+            for (const auto& op : os_ports) {
+                if (op == port_) add_cand(op);
+            }
+            for (const auto& op : os_ports) add_cand(op);
+        } else {
+            std::printf("[OpenVINS-Win] QueryDosDeviceA returned 0 (Win32 err=%lu); probing COM1..COM64...\n", static_cast<unsigned long>(qdd_err));
+            std::fflush(stdout);
+            add_cand(port_);
+            for (int k = 1; k <= 64; ++k) add_cand("COM" + std::to_string(k));
+        }
+
+        std::vector<int> baud_cands = {baud_, 115200, 9600, 230400, 460800, 921600, 57600, 38400};
+        std::vector<int> unique_bauds;
+        for (int b : baud_cands) {
             bool seen = false;
-            for (const auto& s : cands) if (s == c) { seen = true; break; }
-            if (!seen) cands.push_back(c);
+            for (int u : unique_bauds) if (u == b) { seen = true; break; }
+            if (!seen && b > 0) unique_bauds.push_back(b);
         }
 
         HANDLE h_good = INVALID_HANDLE_VALUE;
         for (const auto& c : cands) {
-            HANDLE h = open_serial_win(c, baud_);
-            if (h != INVALID_HANDLE_VALUE) {
-                if (has_valid_witmotion(h, 260)) {
-                    DWORD nw = 0;
-                    WriteFile(h, unlock_cmd, 5, &nw, NULL);
-                    Sleep(15);
-                    WriteFile(h, rate200_cmd, 5, &nw, NULL);
-                    PurgeComm(h, PURGE_RXCLEAR);
-                    h_good = h;
-                    port_ = c;
-                    break;
+            for (int test_baud : unique_bauds) {
+                DWORD err = 0;
+                HANDLE h = open_serial_win(c, test_baud, &err);
+                if (h == INVALID_HANDLE_VALUE) {
+                    if (err == ERROR_ACCESS_DENIED) {
+                        std::printf("[OpenVINS-Win] Serial port %s is BUSY / ACCESS_DENIED (occupied by another process).\n", c.c_str());
+                        std::fflush(stdout);
+                    }
+                    break; // No need to test other bauds if port cannot be opened
                 }
-                CloseHandle(h);
-            }
-
-            // Auto-detect factory-default 9600 baud WitMotion IMU and upgrade to 115200 @ 200Hz
-            if (baud_ != 9600) {
-                HANDLE h96 = open_serial_win(c, 9600);
-                if (h96 != INVALID_HANDLE_VALUE) {
-                    if (has_valid_witmotion(h96, 350)) {
+                size_t rx_bytes = 0;
+                int wait_ms = (test_baud == 9600) ? 360 : 260;
+                if (has_valid_witmotion(h, wait_ms, &rx_bytes)) {
+                    if (test_baud == 9600) {
                         std::printf("[OpenVINS-Win] Detected WitMotion IMU on %s @ 9600 baud; upgrading to 115200 baud @ 200Hz...\n",
                                     c.c_str());
                         DWORD nw = 0;
-                        WriteFile(h96, unlock_cmd, 5, &nw, NULL);
+                        WriteFile(h, unlock_cmd, 5, &nw, NULL);
                         Sleep(25);
-                        WriteFile(h96, rate200_cmd, 5, &nw, NULL);
+                        WriteFile(h, rate200_cmd, 5, &nw, NULL);
                         Sleep(25);
-                        WriteFile(h96, baud115k_cmd, 5, &nw, NULL);
+                        WriteFile(h, baud115k_cmd, 5, &nw, NULL);
                         Sleep(50);
-                        CloseHandle(h96);
+                        CloseHandle(h);
 
                         HANDLE h115 = open_serial_win(c, 115200);
                         if (h115 != INVALID_HANDLE_VALUE) {
@@ -194,7 +252,6 @@ public:
                             }
                             CloseHandle(h115);
                         }
-
                         HANDLE h_fb = open_serial_win(c, 9600);
                         if (h_fb != INVALID_HANDLE_VALUE && has_valid_witmotion(h_fb, 300)) {
                             h_good = h_fb;
@@ -204,10 +261,26 @@ public:
                         }
                         if (h_fb != INVALID_HANDLE_VALUE) CloseHandle(h_fb);
                     } else {
-                        CloseHandle(h96);
+                        DWORD nw = 0;
+                        WriteFile(h, unlock_cmd, 5, &nw, NULL);
+                        Sleep(15);
+                        WriteFile(h, rate200_cmd, 5, &nw, NULL);
+                        PurgeComm(h, PURGE_RXCLEAR);
+                        h_good = h;
+                        port_ = c;
+                        baud_ = test_baud;
+                        break;
                     }
+                } else {
+                    if (rx_bytes > 0) {
+                        std::printf("[OpenVINS-Win] Port %s @ %d baud received %zu bytes, but no WitMotion 0x55 frame.\n",
+                                    c.c_str(), test_baud, rx_bytes);
+                        std::fflush(stdout);
+                    }
+                    CloseHandle(h);
                 }
             }
+            if (h_good != INVALID_HANDLE_VALUE) break;
         }
         if (h_good == INVALID_HANDLE_VALUE) {
             connected_.store(false);
@@ -297,6 +370,16 @@ public:
         std::vector<RawImuSample> out(queue_.begin(), queue_.end());
         queue_.clear();
         return out;
+    }
+
+    size_t discard_older_than(double min_ts) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        size_t removed = 0;
+        while (!queue_.empty() && queue_.front().timestamp < min_ts) {
+            queue_.pop_front();
+            removed++;
+        }
+        return removed;
     }
 
     bool wait_until_ts(double target_ts, int max_wait_ms) {
@@ -563,7 +646,7 @@ private:
 // ============================================================================
 // 2. Parameter Presets (EuRoC MAV & Custom Calibrated 640x480 Live Hardware)
 // ============================================================================
-VioManagerOptions make_euroc_params(bool use_stereo) {
+VioManagerOptions make_euroc_params(bool use_stereo, bool real_sensor_inflation = true, bool calib_online = false) {
     VioManagerOptions params;
 
     Eigen::Matrix<double, 8, 1> intr0;
@@ -605,23 +688,50 @@ VioManagerOptions make_euroc_params(bool use_stereo) {
     params.use_aruco = false;
     params.init_window_time = 0.75;
     params.init_imu_thresh = 1.2;
-    params.fast_threshold = 15;
-    params.grid_x = 5;
-    params.grid_y = 3;
+
+    // P1: Faster SLAM landmark anchoring for fixed-baseline stereo (0.8s vs 2.0s)
+    params.dt_slam_delay = use_stereo ? 0.8 : 1.5;
+
+    // P4: Denser uniform spatial grid (7x5) + bounded per-frame MSCKF update batch size
+    params.fast_threshold = 12;
+    params.grid_x = 7;
+    params.grid_y = 5;
     params.num_pts = 150;
+
+    // P2: Dynamic flight vibration & motion-blur noise inflation for real drone data
+    if (real_sensor_inflation) {
+        params.imu_noises.sigma_w   = 1.6968e-04 * 2.0;
+        params.imu_noises.sigma_w_2 = params.imu_noises.sigma_w * params.imu_noises.sigma_w;
+        params.imu_noises.sigma_a   = 2.0000e-03 * 2.0;
+        params.imu_noises.sigma_a_2 = params.imu_noises.sigma_a * params.imu_noises.sigma_a;
+
+        params.msckf_options.sigma_pix = 1.35;
+        params.msckf_options.sigma_pix_sq = 1.35 * 1.35;
+        params.msckf_options.chi2_multipler = 6;
+        params.slam_options.sigma_pix = 1.35;
+        params.slam_options.sigma_pix_sq = 1.35 * 1.35;
+        params.slam_options.chi2_multipler = 6;
+    }
+
     params.state_options.imu_avg = true;
     params.state_options.do_fej = true;
     params.state_options.use_rk4_integration = true;
-    params.state_options.do_calib_camera_pose = true;
+    // P1: Lock factory Kalibr extrinsics & FPGA-synced timeoffset unless --calib_online is requested
+    params.state_options.do_calib_camera_pose = calib_online;
     params.state_options.do_calib_camera_intrinsics = false;
-    params.state_options.do_calib_camera_timeoffset = true;
+    params.state_options.do_calib_camera_timeoffset = calib_online;
     params.state_options.max_slam_features = 50;
     params.state_options.max_slam_in_update = 25;
+    params.state_options.max_msckf_in_update = 40;
     params.state_options.feat_rep_slam = LandmarkRepresentation::from_string("ANCHORED_FULL_INVERSE_DEPTH");
+
+    // P3: Enable dual-gated Zero-Velocity Update & lockout watchdog recovery
+    params.use_zupt = true;
+    params.use_watchdog_reset = true;
     return params;
 }
 
-VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height, const std::string& calib_override = "") {
+VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height, const std::string& calib_override = "", const std::string& cam_imu_override = "") {
     VioManagerOptions params;
 
     Eigen::Matrix<double, 8, 1> intr0;
@@ -712,12 +822,12 @@ VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height
     double calibrated_camimu_dt = 0.0;
     bool has_cam_imu_calib = false;
 
-    std::vector<std::string> cam_imu_cands = {
-        "OpenVINS-zk-dev/config/cam_imu_calib.yaml",
-        "config/cam_imu_calib.yaml",
-        "../../config/cam_imu_calib.yaml",
-        "../config/cam_imu_calib.yaml"
-    };
+    std::vector<std::string> cam_imu_cands;
+    if (!cam_imu_override.empty()) cam_imu_cands.push_back(cam_imu_override);
+    cam_imu_cands.push_back("OpenVINS-zk-dev/config/cam_imu_calib.yaml");
+    cam_imu_cands.push_back("config/cam_imu_calib.yaml");
+    cam_imu_cands.push_back("../../config/cam_imu_calib.yaml");
+    cam_imu_cands.push_back("../config/cam_imu_calib.yaml");
     for (const auto& ecand : cam_imu_cands) {
         std::ifstream echk(ecand);
         if (!echk.is_open()) continue;
@@ -726,11 +836,18 @@ VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height
         cv::FileStorage efs(ecand, cv::FileStorage::READ);
         if (!efs.isOpened()) continue;
 
-        cv::Mat m_R_c0i, m_p_c0i;
+        cv::Mat m_R_c0i, m_p_c0i, m_bg, m_ba;
         efs["R_C0toI"] >> m_R_c0i;
         efs["p_C0inI"] >> m_p_c0i;
         if (!efs["calib_camimu_dt"].empty()) {
             efs["calib_camimu_dt"] >> calibrated_camimu_dt;
+            params.has_offline_camimu_dt = true;
+        }
+        if (!efs["gyro_bias_rps"].empty()) {
+            efs["gyro_bias_rps"] >> m_bg;
+        }
+        if (!efs["accel_bias_mps2"].empty()) {
+            efs["accel_bias_mps2"] >> m_ba;
         }
         efs.release();
 
@@ -750,9 +867,21 @@ VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height
             p_C0inI = Eigen::Vector3d(rp.at<double>(0, 0), rp.at<double>(1, 0), rp.at<double>(2, 0));
             has_cam_imu_calib = true;
         }
+        if (m_bg.total() == 3 && m_ba.total() == 3) {
+            cv::Mat rbg = m_bg.reshape(1, 3);
+            cv::Mat rba = m_ba.reshape(1, 3);
+            Eigen::Vector3d bg_c(rbg.at<double>(0, 0), rbg.at<double>(1, 0), rbg.at<double>(2, 0));
+            Eigen::Vector3d ba_c(rba.at<double>(0, 0), rba.at<double>(1, 0), rba.at<double>(2, 0));
+            if (bg_c.allFinite() && ba_c.allFinite() && bg_c.norm() < 0.25 && ba_c.norm() < 1.0) {
+                params.has_calib_imu_biases = true;
+                params.init_bg_prior = bg_c;
+                params.init_ba_prior = ba_c;
+            }
+        }
         calibrated_camimu_dt = std::clamp(calibrated_camimu_dt, -0.10, 0.10);
-        std::printf("[OpenVINS-Win] Loaded calibrated Camera-IMU extrinsics (p_C0inI=[%+.3f, %+.3f, %+.3f]m, dt=%+.2f ms) from %s\n",
-                    p_C0inI.x(), p_C0inI.y(), p_C0inI.z(), calibrated_camimu_dt * 1000.0, ecand.c_str());
+        std::printf("[OpenVINS-Win] Loaded calibrated Camera-IMU extrinsics (p_C0inI=[%+.3f, %+.3f, %+.3f]m, dt=%+.2f ms, bias_prior=%s) from %s\n",
+                    p_C0inI.x(), p_C0inI.y(), p_C0inI.z(), calibrated_camimu_dt * 1000.0,
+                    params.has_calib_imu_biases ? "YES" : "NO", ecand.c_str());
         break;
     }
 
@@ -789,53 +918,73 @@ VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height
         params.camera_wh[1] = {width, height};
     }
 
-    // Official OpenVINS core with consumer 15.6Hz rolling-shutter USB stereo + WitMotion MEMS IMU adaptation
+    // Official OpenVINS core adapted for 15Hz UVC stereo + 200Hz WitMotion MEMS IMU (auto-exposure + CLAHE + zero-shake stationary init)
     params.state_options.num_cameras = use_stereo ? 2 : 1;
     params.use_stereo = use_stereo;
     params.use_aruco = false;
-    params.init_window_time = 0.75;
-    params.init_imu_thresh = 0.8;
-    params.dt_slam_delay = 1.0;
+    params.init_window_time = 0.65;
+    params.init_imu_thresh = use_stereo ? 0.35 : 0.65;
+    params.init_allow_stationary = use_stereo;
+    params.dt_slam_delay = 0.45;
 
-    // Dense low-threshold grid extraction so indoor walls/desk edges still yield KLT tracks
+    // Dense low-threshold grid extraction + sharp 15x15 CLAHE KLT pyramid
     params.fast_threshold = 8;
     params.grid_x = 8;
     params.grid_y = 5;
     params.num_pts = 200;
     params.min_px_dist = 9;
+    params.klt_pyr_levels = 5;
+    params.klt_win_px = 15;
+    params.klt_ransac_thresh_px = 1.0;
 
-    // Near-desk (15cm) to room-scale (25m) stereo triangulation & rolling-shutter pixel noise
+    // Near-desk (15cm) to indoor room-scale (12m) stereo triangulation & rolling-shutter pixel noise
     params.featinit_options.min_dist = 0.15;
-    params.featinit_options.max_dist = 25.0;
-    params.featinit_options.max_cond_number = 3000.0;
+    params.featinit_options.max_dist = 12.0;
+    params.featinit_options.max_cond_number = 450.0;
 
-    params.msckf_options.sigma_pix = 1.8;
-    params.msckf_options.sigma_pix_sq = 1.8 * 1.8;
-    params.msckf_options.chi2_multipler = 9;
-    params.slam_options.sigma_pix = 1.8;
-    params.slam_options.sigma_pix_sq = 1.8 * 1.8;
-    params.slam_options.chi2_multipler = 9;
+    params.msckf_options.sigma_pix = 1.5;
+    params.msckf_options.sigma_pix_sq = 1.5 * 1.5;
+    params.msckf_options.chi2_multipler = 5;
+    params.slam_options.sigma_pix = 1.5;
+    params.slam_options.sigma_pix_sq = 1.5 * 1.5;
+    params.slam_options.chi2_multipler = 5;
 
-    // Hardware camera-to-IMU time offset & realistic 200Hz WitMotion serial MEMS noise densities
+    // Rolling-shutter angular-rate pixel uncertainty (~22ms CMOS frame readout) & +45ms USB-UART IMU arrival delay headroom
+    params.rolling_shutter_dt_sec = 0.022;
+    params.max_slam_init_gyro_rad_s = 0.0;
+    params.calib_dt_min_sec = -0.045;
+    params.calib_dt_max_sec =  0.035;
+    params.enable_rot_jump_guard = true;
+    params.enable_stereo_anchor_reloc = use_stereo;
+
+    // Hardware camera-to-IMU time offset & tightened bias random-walk so sparse intervals never corrupt bg_y / ba
     params.calib_camimu_dt = calibrated_camimu_dt;
     params.imu_noises.sigma_w  = 3.5000e-3;
-    params.imu_noises.sigma_wb = 8.0000e-5;
+    params.imu_noises.sigma_wb = 1.2000e-5;
     params.imu_noises.sigma_a  = 5.0000e-2;
-    params.imu_noises.sigma_ab = 3.0000e-3;
+    params.imu_noises.sigma_ab = 2.0000e-4;
 
-    // Lock calibrated Camera-IMU extrinsics so degenerate planar/desktop motions never corrupt them online
+    // 15Hz UVC stereo short sliding window: 9 clones = 0.60s (promotes SLAM landmarks in 10 frames instead of 16)
     params.state_options.imu_avg = true;
     params.state_options.do_fej = true;
     params.state_options.use_rk4_integration = true;
     params.state_options.do_calib_camera_pose = false;
     params.state_options.do_calib_camera_intrinsics = false;
-    params.state_options.do_calib_camera_timeoffset = !has_cam_imu_calib;
+    params.state_options.do_calib_camera_timeoffset = true;
+    params.state_options.max_clone_size = 9;
     params.state_options.max_slam_features = 50;
     params.state_options.max_slam_in_update = 25;
+    params.state_options.max_msckf_in_update = 45;
     params.state_options.feat_rep_slam = LandmarkRepresentation::from_string("ANCHORED_FULL_INVERSE_DEPTH");
 
-    // Enable dual-gated ZUPT & blank-wall lockout auto-recovery
+    // Calibrated live WitMotion + 640x480 UVC stereo ZUPT & blank-wall auto-recovery
     params.use_zupt = true;
+    params.zupt_options.max_median_disparity_px = 0.65;
+    params.zupt_options.max_p75_disparity_px    = 1.00;
+    params.zupt_options.max_gyro_mean_rad_s     = 0.065;
+    params.zupt_options.max_gyro_std_rad_s      = 0.045;
+    params.zupt_options.max_accel_std_mps2      = 0.35;
+    params.zupt_options.max_gravity_err_mps2    = 0.62;
     params.use_watchdog_reset = true;
     return params;
 }
@@ -1467,7 +1616,6 @@ int run_robustness_self_test() {
 
     const double dt_imu = 0.005;  // 200 Hz
     const double dt_cam = 0.064;  // 15.625 Hz
-    const double dt_off = params.calib_camimu_dt;
     double next_cam_t = dt_cam;
 
     int zupt_textured_cnt = 0;
@@ -1524,7 +1672,8 @@ int run_robustness_self_test() {
                                 + Eigen::Vector3d(randn_approx(), randn_approx(), randn_approx()) * 0.045;
         sys.feed_measurement_imu(t_imu, wm_meas, am_meas);
 
-        if (t_imu >= next_cam_t + dt_off + 0.006) {
+        const double cur_dt_off = sys.get_state()->_calib_dt_CAMtoIMU->value()(0);
+        if (t_imu >= next_cam_t + cur_dt_off + 0.006) {
             const double tc = next_cam_t;
             const bool is_blank = (tc > 4.0 && tc <= 12.5);
             cv::Mat img0, img1;
@@ -1570,26 +1719,404 @@ int run_robustness_self_test() {
     return ok ? 0 : 1;
 }
 
+int run_rotation_self_test() {
+    std::printf("======================================================================\n");
+    std::printf("[RotTest] Pure Yaw & Pitch Rotation Test (15.6Hz RS + -32ms UVC Delay)\n");
+    std::printf("======================================================================\n");
+
+    VioManagerOptions params = make_live_custom_params(true, 640, 480);
+    VioManager sys(params);
+
+    auto get_T_ItoC = [&](size_t cid) {
+        Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+        T.block<3, 3>(0, 0) = quat_2_Rot(params.camera_extrinsics.at(cid).block<4, 1>(0, 0));
+        T.block<3, 1>(0, 3) = params.camera_extrinsics.at(cid).block<3, 1>(4, 0);
+        return T;
+    };
+    const Eigen::Matrix4d T_ItoC0 = get_T_ItoC(0);
+    const Eigen::Matrix4d T_ItoC1 = get_T_ItoC(1);
+    const Eigen::VectorXd intr0 = params.camera_intrinsics.at(0);
+    const Eigen::VectorXd intr1 = params.camera_intrinsics.at(1);
+
+    Eigen::Matrix3d R_GtoC0_init;
+    R_GtoC0_init << 1.0,  0.0,  0.0,
+                    0.0,  0.0, -1.0,
+                    0.0,  1.0,  0.0;
+    const Eigen::Matrix3d R_GtoI_init = T_ItoC0.block<3, 3>(0, 0).transpose() * R_GtoC0_init;
+
+    // 360-degree single-surface room wall features (non-overlapping -> zero T-junction occlusion artifacts)
+    std::vector<Eigen::Vector3d> world_pts;
+    for (int ia = -22; ia <= 22; ++ia) {
+        for (int iz = -6; iz <= 7; ++iz) {
+            double az = ia * (M_PI / 23.0) + ((iz % 2 == 0) ? 0.032 : -0.032);
+            double r = 1.65 + 0.22 * std::cos(az * 2.0);
+            double z = iz * 0.17;
+            world_pts.emplace_back(r * std::sin(az), r * std::cos(az), z);
+        }
+    }
+
+    // Store true orientation history for exact delayed + rolling-shutter row pose lookup
+    struct PoseHist { double t; Eigen::Matrix3d R_GtoI; Eigen::Vector3d p_IinG; };
+    std::vector<PoseHist> hist;
+    hist.reserve(4500);
+    auto lookup_pose = [&](double t_q, Eigen::Matrix3d& out_R, Eigen::Vector3d& out_p) {
+        if (hist.empty()) { out_R = R_GtoI_init; out_p.setZero(); return; }
+        if (t_q <= hist.front().t) { out_R = hist.front().R_GtoI; out_p = hist.front().p_IinG; return; }
+        if (t_q >= hist.back().t)  { out_R = hist.back().R_GtoI;  out_p = hist.back().p_IinG;  return; }
+        size_t lo = 0, hi = hist.size() - 1;
+        while (lo + 1 < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (hist[mid].t <= t_q) lo = mid;
+            else hi = mid;
+        }
+        double a = (t_q - hist[lo].t) / std::max(1e-6, hist[hi].t - hist[lo].t);
+        Eigen::Vector3d dth = log_so3(hist[hi].R_GtoI * hist[lo].R_GtoI.transpose());
+        out_R = exp_so3(a * dth) * hist[lo].R_GtoI;
+        out_p = (1.0 - a) * hist[lo].p_IinG + a * hist[hi].p_IinG;
+    };
+
+    const double true_uvc_dt = -0.016; // Realistic -16ms net Cam-IMU offset (10ms shift from -6.2ms YAML + 20ms RS)
+    const double rs_readout  =  0.020; // 20ms top-to-bottom rolling-shutter readout
+
+    auto distort_uv_f = [](const Eigen::VectorXd& intr, double xn, double yn, double& u_out, double& v_out) {
+        const double r2 = xn * xn + yn * yn;
+        const double r4 = r2 * r2;
+        const double radial = 1.0 + intr(4) * r2 + intr(5) * r4;
+        const double xd = xn * radial + 2.0 * intr(6) * xn * yn + intr(7) * (r2 + 2.0 * xn * xn);
+        const double yd = yn * radial + intr(6) * (r2 + 2.0 * yn * yn) + 2.0 * intr(7) * xn * yn;
+        u_out = intr(0) * xd + intr(2);
+        v_out = intr(1) * yd + intr(3);
+    };
+
+    auto render_rs_stereo = [&](double tc, cv::Mat& out0, cv::Mat& out1) {
+        out0 = cv::Mat(480, 640, CV_8UC1, cv::Scalar(165));
+        out1 = cv::Mat(480, 640, CV_8UC1, cv::Scalar(165));
+        Eigen::Matrix3d R_mid;
+        Eigen::Vector3d p_mid;
+        lookup_pose(tc + true_uvc_dt, R_mid, p_mid);
+
+        auto draw_cam = [&](const Eigen::Matrix4d& T_ItoC, const Eigen::VectorXd& intr, cv::Mat& img) {
+            Eigen::Matrix3d R_ItoC = T_ItoC.block<3, 3>(0, 0);
+            Eigen::Vector3d p_IinC = T_ItoC.block<3, 1>(0, 3);
+            for (size_t k = 0; k < world_pts.size(); ++k) {
+                Eigen::Vector3d p_approx = (R_ItoC * R_mid) * (world_pts[k] - p_mid) + p_IinC;
+                if (p_approx.z() <= 0.25) continue;
+                double u_ap = 0.0, v_ap = 0.0;
+                distort_uv_f(intr, p_approx.x() / p_approx.z(), p_approx.y() / p_approx.z(), u_ap, v_ap);
+                double row_frac = std::clamp((v_ap - 240.0) / 480.0, -0.5, 0.5);
+                Eigen::Matrix3d R_row;
+                Eigen::Vector3d p_row;
+                lookup_pose(tc + true_uvc_dt + row_frac * rs_readout, R_row, p_row);
+                Eigen::Vector3d p_CinC = (R_ItoC * R_row) * (world_pts[k] - p_row) + p_IinC;
+                if (p_CinC.z() <= 0.25) continue;
+                double uf = 0.0, vf = 0.0;
+                distort_uv_f(intr, p_CinC.x() / p_CinC.z(), p_CinC.y() / p_CinC.z(), uf, vf);
+                if (uf >= 14.0 && uf < 626.0 && vf >= 14.0 && vf < 466.0) {
+                    constexpr int kSub = 16; // shift=4 -> 1/16th pixel anti-aliased sub-pixel rendering
+                    int rx = (3 + static_cast<int>((k * 7) % 5)) * kSub;
+                    int ry = (3 + static_cast<int>((k * 13) % 5)) * kSub;
+                    int su = static_cast<int>(std::lround(uf * kSub));
+                    int sv = static_cast<int>(std::lround(vf * kSub));
+                    int shade1 = 25 + static_cast<int>((k * 53) % 90);
+                    int shade2 = 195 + static_cast<int>((k * 31) % 55);
+                    if ((k % 2) == 1) std::swap(shade1, shade2);
+                    cv::rectangle(img, cv::Point(su - rx, sv - ry), cv::Point(su + rx, sv + ry),
+                                  cv::Scalar(shade1), cv::FILLED, cv::LINE_AA, 4);
+                    int dx = (static_cast<int>((k * 11) % 5) - 2) * kSub;
+                    int dy = (static_cast<int>((k * 17) % 5) - 2) * kSub;
+                    cv::circle(img, cv::Point(su + dx, sv + dy), (2 + static_cast<int>(k % 2)) * kSub,
+                               cv::Scalar(shade2), cv::FILLED, cv::LINE_AA, 4);
+                }
+            }
+        };
+        draw_cam(T_ItoC0, intr0, out0);
+        draw_cam(T_ItoC1, intr1, out1);
+    };
+
+    Eigen::Matrix<double, 17, 1> init_state = Eigen::Matrix<double, 17, 1>::Zero();
+    init_state(0, 0) = 0.0;
+    init_state.block<4, 1>(1, 0) = rot_2_quat(R_GtoI_init);
+    init_state.block<3, 1>(11, 0) = params.init_bg_prior;
+    init_state.block<3, 1>(14, 0) = params.init_ba_prior;
+    sys.initialize_with_gt(init_state);
+
+    const double dt_imu = 0.005;
+    const double dt_cam = 0.064;
+    double next_cam_t = dt_cam;
+
+    uint32_t rng = 7654321u;
+    auto randn_approx = [&]() -> double {
+        double s = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            rng = 1664525u * rng + 1013904223u;
+            s += (rng >> 8) * (1.0 / 16777216.0);
+        }
+        return (s - 3.0) * 1.41421356;
+    };
+
+    Eigen::Matrix3d true_R_GtoI = R_GtoI_init;
+    Eigen::Vector3d true_pos = Eigen::Vector3d::Zero();
+    hist.push_back({0.0, true_R_GtoI, true_pos});
+
+    Eigen::Vector3d prev_est_p = Eigen::Vector3d::Zero();
+    double max_yaw_drift_m = 0.0;
+    double max_pitch_drift_m = 0.0;
+    double max_step_cm = 0.0;
+    double max_rot_speed = 0.0;
+
+    for (int step = 1; step <= 3200; ++step) {
+        const double t_imu = step * dt_imu; // 16.0s total
+        Eigen::Vector3d w_G = Eigen::Vector3d::Zero();
+        if (t_imu > 1.5 && t_imu <= 7.5) {
+            // Pure Left/Right Yaw sweeps (+/- 50 deg, peak ~92 deg/s, zero-onset smooth ramp)
+            double tau = t_imu - 1.5;
+            double env = std::min(1.0, tau / 0.35) * std::min(1.0, (6.0 - tau) / 0.35);
+            w_G.z() = env * 0.88 * 1.85 * std::cos(1.85 * tau);
+        } else if (t_imu > 8.5 && t_imu <= 14.0) {
+            // Pure Up/Down Pitch sweeps (+/- 38 deg, peak ~75 deg/s, zero-onset smooth ramp)
+            double tau = t_imu - 8.5;
+            double env = std::min(1.0, tau / 0.35) * std::min(1.0, (5.5 - tau) / 0.35);
+            w_G.x() = env * 0.66 * 1.98 * std::cos(1.98 * tau);
+        }
+
+        Eigen::Vector3d wm_true = true_R_GtoI * w_G;
+        if (wm_true.norm() > 1e-8) {
+            true_R_GtoI = exp_so3(-wm_true * dt_imu) * true_R_GtoI;
+        }
+        hist.push_back({t_imu, true_R_GtoI, true_pos});
+
+        Eigen::Vector3d wm_meas = wm_true + params.init_bg_prior + Eigen::Vector3d(randn_approx(), randn_approx(), randn_approx()) * 0.003;
+        Eigen::Vector3d am_meas = true_R_GtoI * Eigen::Vector3d(0.0, 0.0, 9.81)
+                                + params.init_ba_prior
+                                + Eigen::Vector3d(randn_approx(), randn_approx(), randn_approx()) * 0.035;
+        sys.feed_measurement_imu(t_imu, wm_meas, am_meas);
+
+        const double cur_dt_off = sys.get_state()->_calib_dt_CAMtoIMU->value()(0);
+        if (t_imu >= next_cam_t + std::max(cur_dt_off, 0.0) + 0.010) {
+            const double tc = next_cam_t;
+            cv::Mat img0, img1;
+            render_rs_stereo(tc, img0, img1);
+            sys.feed_measurement_stereo(tc, img0, img1, 0, 1);
+
+            Eigen::Vector3d est_p = sys.get_state()->_imu->pos();
+            double step_cm = (est_p - prev_est_p).norm() * 100.0;
+            prev_est_p = est_p;
+            max_step_cm = std::max(max_step_cm, step_cm);
+            max_rot_speed = std::max(max_rot_speed, sys.get_state()->_imu->vel().norm());
+            if (tc > 1.5 && tc <= 8.5) max_yaw_drift_m = std::max(max_yaw_drift_m, est_p.norm());
+            if (tc > 8.5) max_pitch_drift_m = std::max(max_pitch_drift_m, est_p.norm());
+            if (static_cast<int>(std::lround(tc / dt_cam)) % 15 == 0) {
+                Eigen::Matrix3d Rb;
+                Eigen::Vector3d rpy;
+                extract_cam_rig_pose_and_rpy(sys.get_state(), true, Rb, rpy);
+                Eigen::Vector3d ev = sys.get_state()->_imu->vel();
+                std::printf("  [RotTest t=%4.2fs] RPY=(%+5.1f,%+5.1f,%+5.1f) | Pos=(%+6.3f,%+6.3f,%+6.3f) | Vel=(%+5.2f,%+5.2f,%+5.2f) | dt=%+6.2fms | SLAM=%2zu MSCKF=%2zu | step=%.1fcm\n",
+                            tc, rpy.x(), rpy.y(), rpy.z(), est_p.x(), est_p.y(), est_p.z(), ev.x(), ev.y(), ev.z(),
+                            sys.get_state()->_calib_dt_CAMtoIMU->value()(0) * 1000.0,
+                            sys.get_state()->_features_SLAM.size(), sys.get_good_features_MSCKF().size(), step_cm);
+            }
+            next_cam_t += dt_cam;
+        }
+    }
+
+    const double est_dt_ms = sys.get_state()->_calib_dt_CAMtoIMU->value()(0) * 1000.0;
+    const double final_drift_m = sys.get_state()->_imu->pos().norm();
+    std::printf("[RotTest] Converged calib_dt   = %+.2f ms (initial %+.2f ms -> true %+.2f ms)\n",
+                est_dt_ms, params.calib_camimu_dt * 1000.0, true_uvc_dt * 1000.0);
+    std::printf("[RotTest] Max Pure-Yaw Drift   = %.4f m   | Max Pure-Pitch Drift = %.4f m\n", max_yaw_drift_m, max_pitch_drift_m);
+    std::printf("[RotTest] Max Single-Step Jump = %.2f cm  | Peak Spurious |Vel|  = %.3f m/s\n", max_step_cm, max_rot_speed);
+    std::printf("[RotTest] Final Pos Drift      = %.4f m   | Final SLAM Landmarks = %zu\n",
+                final_drift_m, sys.get_state()->_features_SLAM.size());
+
+    const bool ok = (max_yaw_drift_m < 0.12) &&
+                    (max_pitch_drift_m < 0.12) &&
+                    (max_step_cm < 6.0) &&
+                    (final_drift_m < 0.10);
+    std::printf("[RotTest] OVERALL RESULT: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+int run_record_replay_self_test(const std::string& out_base_dir) {
+    std::printf("======================================================================\n");
+    std::printf("[RecReplayTest] Verifying Asynchronous Stereo+IMU Recording & Replay\n");
+    std::printf("======================================================================\n");
+
+    VioManagerOptions params = make_live_custom_params(true, 640, 480);
+    std::string test_root = out_base_dir + "/rec_selftest_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(test_root, ec);
+
+    ov_recorder::LiveDatasetRecorder recorder;
+    if (!recorder.start(test_root, "", "selftest", true, 640, 480, 1, "COM5", 115200)) {
+        std::cerr << "[RecReplayTest] Failed to start recorder!\n";
+        return 1;
+    }
+
+    auto get_T_ItoC = [&](size_t cid) {
+        Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+        T.block<3, 3>(0, 0) = quat_2_Rot(params.camera_extrinsics.at(cid).block<4, 1>(0, 0));
+        T.block<3, 1>(0, 3) = params.camera_extrinsics.at(cid).block<3, 1>(4, 0);
+        return T;
+    };
+    const Eigen::Matrix4d T_ItoC0 = get_T_ItoC(0);
+    const Eigen::Matrix4d T_ItoC1 = get_T_ItoC(1);
+    const Eigen::VectorXd intr0 = params.camera_intrinsics.at(0);
+    const Eigen::VectorXd intr1 = params.camera_intrinsics.at(1);
+
+    Eigen::Matrix3d R_GtoC0_init;
+    R_GtoC0_init << 1.0,  0.0,  0.0,
+                    0.0,  0.0, -1.0,
+                    0.0,  1.0,  0.0;
+    Eigen::Matrix3d R_GtoI_init = T_ItoC0.block<3, 3>(0, 0).transpose() * R_GtoC0_init;
+
+    std::vector<Eigen::Vector3d> world_pts;
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -9; ix <= 9; ++ix) {
+            world_pts.emplace_back(ix * 0.06, 1.25 + 0.15 * std::sin(ix * 0.7 + iy * 0.5), iy * 0.05);
+        }
+    }
+    auto draw_cam = [&](const Eigen::Matrix4d& T_ItoC, const Eigen::VectorXd& intr, const Eigen::Vector3d& p_IinG, cv::Mat& img) {
+        img = cv::Mat(480, 640, CV_8UC1, cv::Scalar(180));
+        Eigen::Matrix3d R_ItoC = T_ItoC.block<3, 3>(0, 0);
+        Eigen::Vector3d p_IinC = T_ItoC.block<3, 1>(0, 3);
+        Eigen::Matrix3d R_GtoC = R_ItoC * R_GtoI_init;
+        for (size_t k = 0; k < world_pts.size(); ++k) {
+            Eigen::Vector3d p_CinC = R_GtoC * (world_pts[k] - p_IinG) + p_IinC;
+            if (p_CinC.z() <= 0.2) continue;
+            int iu = static_cast<int>(std::lround(intr(0) * (p_CinC.x() / p_CinC.z()) + intr(2)));
+            int iv = static_cast<int>(std::lround(intr(1) * (p_CinC.y() / p_CinC.z()) + intr(3)));
+            if (iu >= 12 && iu < 628 && iv >= 12 && iv < 468) {
+                int r_outer = 5 + static_cast<int>(k % 5);
+                int shade = (k % 2 == 0) ? 30 : 240;
+                cv::circle(img, cv::Point(iu, iv), r_outer + 3, cv::Scalar(120 + static_cast<int>((k * 37) % 60)), cv::FILLED);
+                cv::rectangle(img, cv::Point(iu - r_outer, iv - r_outer), cv::Point(iu + r_outer, iv + r_outer), cv::Scalar(shade), cv::FILLED);
+                cv::circle(img, cv::Point(iu + ((k % 3) - 1), iv), 2, cv::Scalar(255 - shade), cv::FILLED);
+            }
+        }
+    };
+
+    const double dt_imu = 0.005;
+    const double dt_cam = 0.064;
+    double next_cam_t = dt_cam;
+    for (int step = 1; step <= 600; ++step) {
+        double t_imu = step * dt_imu;
+        Eigen::Vector3d wm = params.init_bg_prior;
+        Eigen::Vector3d am = R_GtoI_init * Eigen::Vector3d(0.0, 0.0, 9.81) + params.init_ba_prior;
+        recorder.push_imu(t_imu, wm, am);
+        if (t_imu >= next_cam_t + params.calib_camimu_dt + 0.006) {
+            cv::Mat img0, img1;
+            draw_cam(T_ItoC0, intr0, Eigen::Vector3d::Zero(), img0);
+            draw_cam(T_ItoC1, intr1, Eigen::Vector3d::Zero(), img1);
+            recorder.push_frame(next_cam_t, img0, img1);
+            next_cam_t += dt_cam;
+        }
+    }
+    recorder.stop();
+
+    std::string discovered_mav0 = ov_recorder::find_latest_recorded_mav0(test_root);
+    if (discovered_mav0.empty()) {
+        std::cerr << "[RecReplayTest] Failed to auto-discover latest recorded mav0!\n";
+        return 1;
+    }
+    ov_recorder::RecordedDatasetMeta meta = ov_recorder::inspect_recorded_mav0(discovered_mav0);
+    auto cam0_list = load_euroc_cam_csv(discovered_mav0 + "/cam0/data.csv");
+    auto cam1_list = load_euroc_cam_csv(discovered_mav0 + "/cam1/data.csv");
+    auto imu_list  = load_euroc_imu_csv(discovered_mav0 + "/imu0/data.csv");
+
+    VioManagerOptions rep_params = make_live_custom_params(meta.is_stereo, meta.image_width, meta.image_height,
+                                                           meta.stereo_calib_path, meta.cam_imu_calib_path);
+    VioManager sys(rep_params);
+    size_t imu_idx = 0;
+    int init_frame = -1;
+    int zupt_cnt = 0;
+    for (size_t i = 0; i < cam0_list.size(); ++i) {
+        double t_cam = cam0_list[i].first;
+        cv::Mat img0 = cv::imread(discovered_mav0 + "/cam0/data/" + cam0_list[i].second, cv::IMREAD_GRAYSCALE);
+        cv::Mat img1 = cv::imread(discovered_mav0 + "/cam1/data/" + cam1_list[i].second, cv::IMREAD_GRAYSCALE);
+        while (imu_idx < imu_list.size() && imu_list[imu_idx].ts_sec <= t_cam + 0.006) {
+            sys.feed_measurement_imu(imu_list[imu_idx].ts_sec, imu_list[imu_idx].wm, imu_list[imu_idx].am);
+            imu_idx++;
+        }
+        sys.feed_measurement_stereo(t_cam, img0, img1, 0, 1);
+        if (sys.initialized() && init_frame < 0) init_frame = static_cast<int>(i + 1);
+        if (sys.initialized() && sys.is_zupt_active()) zupt_cnt++;
+    }
+    const int final_slam = static_cast<int>(sys.get_state()->_features_SLAM.size());
+    const double final_pos_err = sys.get_state()->_imu->pos().norm();
+    std::filesystem::remove_all(test_root, ec);
+
+    std::printf("[RecReplayTest] Recorded & Replayed: cam0=%zu, cam1=%zu, imu0=%zu\n",
+                cam0_list.size(), cam1_list.size(), imu_list.size());
+    std::printf("[RecReplayTest] Replay Cold Init Frame=#%d | Final SLAM=%d | ZUPT=%d | PosDrift=%.5fm\n",
+                init_frame, final_slam, zupt_cnt, final_pos_err);
+    const bool ok = (cam0_list.size() >= 40) && (cam1_list.size() == cam0_list.size()) &&
+                    (imu_list.size() >= 550) && (init_frame > 0 && init_frame <= 14) &&
+                    (final_slam >= 25) && (zupt_cnt >= 20) && (final_pos_err < 0.01);
+    std::printf("[RecReplayTest] OVERALL RESULT: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 // ============================================================================
 // 5. Main Entry Point
 // ============================================================================
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    {
+        std::string exe_folder = ".";
+        char mod_path[MAX_PATH] = {0};
+        DWORD mlen = GetModuleFileNameA(NULL, mod_path, MAX_PATH);
+        if (mlen > 0 && mlen < MAX_PATH) {
+            std::string mp(mod_path, mlen);
+            size_t sl = mp.find_last_of("\\/");
+            if (sl != std::string::npos) exe_folder = mp.substr(0, sl);
+        }
+        const std::vector<std::string> qt_plat_cands = {
+            exe_folder + "\\platforms",
+            "C:\\msys64\\ucrt64\\share\\qt6\\plugins\\platforms",
+            "C:\\msys64\\ucrt64\\lib\\qt6\\plugins\\platforms",
+            "C:\\msys64\\ucrt64\\share\\qt5\\plugins\\platforms",
+            "C:\\msys64\\ucrt64\\lib\\qt5\\plugins\\platforms"
+        };
+        for (const auto& cand_dir : qt_plat_cands) {
+            std::string qwin_file = cand_dir + "\\qwindows.dll";
+            DWORD attr = GetFileAttributesA(qwin_file.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                SetEnvironmentVariableA("QT_QPA_PLATFORM_PLUGIN_PATH", cand_dir.c_str());
+                size_t psl = cand_dir.find_last_of("\\/");
+                if (psl != std::string::npos) {
+                    std::string plug_root = cand_dir.substr(0, psl);
+                    SetEnvironmentVariableA("QT_PLUGIN_PATH", plug_root.c_str());
+                }
+                break;
+            }
+        }
+    }
+#endif
     std::string mode = "sim";
     std::string euroc_path = "";
     std::string imu_port = "COM5";
     std::string blackbox_out_dir = resolve_default_outputs_dir(argc, argv);
+    std::string datasets_root = ov_recorder::resolve_default_datasets_root(argc, argv);
+    std::string record_dir = "";
     std::string custom_tag = "";
     std::string save_preview_path = "";
     std::string calib_yaml_path = "";
     bool enable_blackbox = true;
+    bool enable_record = false;
+    double record_duration_s = 0.0;
+    bool replay_realtime = false;
+    double replay_speed = 1.0;
     int imu_baud = 115200;
     int cam_id = 1;
     bool cam_explicit = false;
+    bool mono_explicit = false;
     double init_thresh_override = -1.0;
     bool use_stereo = true;
     bool headless = false;
+    bool calib_online = false;
+    bool init_from_gt = true;
     int max_frames = 0;
     int live_w = 640, live_h = 480;
 
@@ -1597,12 +2124,21 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--path" && i + 1 < argc) euroc_path = argv[++i];
+        else if (a == "--record") enable_record = true;
+        else if (a == "--record_dir" && i + 1 < argc) { record_dir = argv[++i]; enable_record = true; }
+        else if (a == "--duration" && i + 1 < argc) record_duration_s = std::stod(argv[++i]);
+        else if (a == "--realtime") replay_realtime = true;
+        else if (a == "--fast") replay_realtime = false;
+        else if (a == "--speed" && i + 1 < argc) { replay_speed = std::max(0.05, std::stod(argv[++i])); replay_realtime = true; }
         else if (a == "--imu" && i + 1 < argc) imu_port = argv[++i];
         else if (a == "--baud" && i + 1 < argc) imu_baud = std::stoi(argv[++i]);
         else if (a == "--cam" && i + 1 < argc) { cam_id = std::stoi(argv[++i]); cam_explicit = true; }
-        else if (a == "--mono") use_stereo = false;
+        else if (a == "--mono") { use_stereo = false; mono_explicit = true; }
         else if (a == "--stereo") use_stereo = true;
         else if (a == "--headless") headless = true;
+        else if (a == "--calib_online") calib_online = true;
+        else if (a == "--init_from_gt") init_from_gt = true;
+        else if (a == "--cold_init" || a == "--no_gt_init") init_from_gt = false;
         else if (a == "--no_blackbox") enable_blackbox = false;
         else if (a == "--output_dir" && i + 1 < argc) blackbox_out_dir = argv[++i];
         else if (a == "--tag" && i + 1 < argc) custom_tag = argv[++i];
@@ -1613,12 +2149,17 @@ int main(int argc, char** argv) {
         else if (a == "--width" && i + 1 < argc) live_w = std::stoi(argv[++i]);
         else if (a == "--height" && i + 1 < argc) live_h = std::stoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
-            std::cout << "Usage: run_openvins_win [--mode sim|euroc|live] [--path <mav0_dir>]\n"
+            std::cout << "Usage: run_openvins_win [--mode sim|euroc|live|record|replay] [--path <mav0_dir>]\n"
                       << "                        [--cam 1] [--imu COM5] [--baud 115200]\n"
+                      << "                        [--record] [--record_dir <dir>] [--duration <sec>]\n"
+                      << "                        [--realtime | --fast] [--speed <1.0>]\n"
                       << "                        [--mono | --stereo] [--max_frames N] [--headless]\n"
+                      << "                        [--init_from_gt | --cold_init] [--calib_online]\n"
                       << "                        [--save_preview <png>] [--init_thresh <val>]\n"
                       << "                        [--output_dir <dir>] [--tag <run_tag>] [--no_blackbox]\n";
             return 0;
+        } else if (!a.empty() && a[0] != '-' && euroc_path.empty()) {
+            euroc_path = a;
         }
     }
 
@@ -1627,12 +2168,26 @@ int main(int argc, char** argv) {
     if (mode == "robustness_test") {
         return run_robustness_self_test();
     }
+    if (mode == "rotation_test") {
+        return run_rotation_self_test();
+    }
+    if (mode == "record_replay_test") {
+        return run_record_replay_self_test(blackbox_out_dir);
+    }
 
     // ------------------------------------------------------------------------
     // MODE 1: Built-in SE(3) B-Spline Visual-Inertial Simulation
     // ------------------------------------------------------------------------
     if (mode == "sim") {
-        VioManagerOptions params = make_euroc_params(use_stereo);
+        // Keep Simulator measurement noise identical to baseline for apple-to-apple benchmarking
+        VioManagerOptions sim_params = make_euroc_params(use_stereo, false, calib_online);
+        if (init_thresh_override >= 0.0) {
+            sim_params.init_imu_thresh = init_thresh_override;
+        }
+        if (!init_from_gt) {
+            // Start from the true stationary origin of udel_gore.txt for realistic cold-start testing
+            sim_params.sim_distance_threshold = -1.0;
+        }
         // Auto-locate bundled ov_data/sim/udel_gore.txt regardless of current working directory
         std::string exe_dir = ".";
         if (argc > 0 && argv[0] != nullptr) {
@@ -1641,7 +2196,7 @@ int main(int argc, char** argv) {
             if (pos != std::string::npos) exe_dir = a0.substr(0, pos);
         }
         std::vector<std::string> sim_cands = {
-            params.sim_traj_path,
+            sim_params.sim_traj_path,
             "ov_data/sim/udel_gore.txt",
             exe_dir + "/../../ov_data/sim/udel_gore.txt",
             exe_dir + "/../ov_data/sim/udel_gore.txt"
@@ -1649,12 +2204,18 @@ int main(int argc, char** argv) {
         for (const auto& c : sim_cands) {
             std::ifstream tf(c);
             if (tf.is_open()) {
-                params.sim_traj_path = c;
+                sim_params.sim_traj_path = c;
                 break;
             }
         }
-        Simulator sim(params);
-        VioManager sys(params);
+        VioManagerOptions sys_params = sim_params;
+        // Adapt ZUPT visual disparity gate to TrackSIM's i.i.d. 1.0-px Gaussian feature noise (Rayleigh(sqrt(2)))
+        sys_params.zupt_options.max_median_disparity_px = 2.10;
+        sys_params.zupt_options.max_p75_disparity_px = 2.85;
+        sys_params.zupt_options.max_gyro_mean_rad_s = 0.025;
+
+        Simulator sim(sim_params);
+        VioManager sys(sys_params);
         OpenVinsDashboard gui;
         std::string bb_tag = custom_tag.empty() ? (use_stereo ? "sim_stereo_imu" : "sim_mono_imu") : custom_tag;
         std::unique_ptr<ov_blackbox::OpenVinsBlackboxLogger> blackbox;
@@ -1663,7 +2224,7 @@ int main(int argc, char** argv) {
         }
 
         Eigen::Matrix<double, 17, 1> init_imustate;
-        if (sim.get_state(sim.current_timestamp(), init_imustate)) {
+        if (init_from_gt && sim.get_state(sim.current_timestamp(), init_imustate)) {
             init_imustate(0, 0) -= sim.get_true_paramters().calib_camimu_dt;
             sys.initialize_with_gt(init_imustate);
         }
@@ -1678,10 +2239,14 @@ int main(int argc, char** argv) {
         int imu_since_cam = 0;
         double err_sq_sum = 0.0;
         int err_cnt = 0;
-        Eigen::Vector3d gt_offset = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d R_gt_to_est_yaw = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d gt_p0 = Eigen::Vector3d::Zero();
+        Eigen::Vector3d est_p0 = Eigen::Vector3d::Zero();
         bool has_offset = false;
 
-        std::printf("[OpenVINS-Win] Running B-spline Simulation (%s)...\n", use_stereo ? "Stereo+IMU" : "Mono+IMU");
+        std::printf("[OpenVINS-Win] Running B-spline Simulation (%s | %s)...\n",
+                    use_stereo ? "Stereo+IMU" : "Mono+IMU",
+                    init_from_gt ? "GT-Init" : "Cold-Init");
         while (sim.ok()) {
             double t_imu = 0.0;
             Eigen::Vector3d wm, am;
@@ -1703,17 +2268,25 @@ int main(int argc, char** argv) {
                     frame_cnt++;
 
                     Eigen::Matrix<double, 17, 1> gt_imustate = Eigen::Matrix<double, 17, 1>::Zero();
-                    bool has_gt = sim.get_state(buffer_timecam + params.calib_camimu_dt, gt_imustate);
+                    bool has_gt = sim.get_state(buffer_timecam + sim_params.calib_camimu_dt, gt_imustate);
                     if (blackbox) {
                         blackbox->log_frame(frame_cnt, buffer_timecam, sys, proc_ms, imu_since_cam, last_am, last_wm, has_gt, gt_imustate);
                     }
                     Eigen::Vector3d gt_p = gt_imustate.block(5, 0, 3, 1);
+                    Eigen::Vector3d gt_p_vis = gt_p;
                     if (sys.initialized() && has_gt) {
                         if (!has_offset) {
-                            gt_offset = gt_p - sys.get_state()->_imu->pos();
+                            Eigen::Matrix3d R_GtoI_gt = quat_2_Rot(gt_imustate.block(1, 0, 4, 1));
+                            Eigen::Matrix3d M = sys.get_state()->_imu->Rot().transpose() * R_GtoI_gt;
+                            double dyaw = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
+                            double cy = std::cos(dyaw), sy = std::sin(dyaw);
+                            R_gt_to_est_yaw << cy, -sy, 0.0, sy, cy, 0.0, 0.0, 0.0, 1.0;
+                            gt_p0 = gt_p;
+                            est_p0 = sys.get_state()->_imu->pos();
                             has_offset = true;
                         }
-                        double e = (sys.get_state()->_imu->pos() - (gt_p - gt_offset)).norm();
+                        gt_p_vis = R_gt_to_est_yaw * (gt_p - gt_p0) + est_p0;
+                        double e = (sys.get_state()->_imu->pos() - gt_p_vis).norm();
                         err_sq_sum += e * e;
                         err_cnt++;
                     }
@@ -1727,7 +2300,7 @@ int main(int argc, char** argv) {
                     if (!headless) {
                         double fps = 1000.0 / std::max(0.5, proc_ms);
                         if (!gui.render(sys, use_stereo ? "SIM Stereo+IMU" : "SIM Mono+IMU",
-                                        frame_cnt, proc_ms, fps, imu_since_cam, has_gt ? &gt_p : nullptr))
+                                        frame_cnt, proc_ms, fps, imu_since_cam, (has_gt && has_offset) ? &gt_p_vis : nullptr))
                             break;
                     }
                     imu_since_cam = 0;
@@ -1744,13 +2317,40 @@ int main(int argc, char** argv) {
     }
 
     // ------------------------------------------------------------------------
-    // MODE 2: EuRoC MAV Dataset Playback (Stereo+IMU or Mono+IMU)
+    // MODE 2: EuRoC MAV Dataset & Recorded Hardware Dataset Replay (euroc / replay)
     // ------------------------------------------------------------------------
-    if (mode == "euroc") {
-        if (euroc_path.empty()) {
-            std::cerr << "[ERROR] Please provide --path <path_to_mav0>\n";
-            return 1;
+    if (mode == "euroc" || mode == "replay") {
+        if (mode == "replay") {
+            if (euroc_path.empty()) {
+                euroc_path = ov_recorder::find_latest_recorded_mav0(datasets_root);
+                if (euroc_path.empty()) {
+                    std::cerr << "[ERROR] No recorded dataset found under " << datasets_root
+                              << ". Please run .\\run_record_demo.bat first or pass --path <mav0_dir>!\n";
+                    return 1;
+                }
+                std::printf("[OpenVINS-Replay] Auto-selected latest recording: %s\n", euroc_path.c_str());
+            } else {
+                std::string resolved = ov_recorder::resolve_mav0_dir(euroc_path);
+                if (!resolved.empty()) euroc_path = resolved;
+            }
+        } else {
+            if (euroc_path.empty()) {
+                std::cerr << "[ERROR] Please provide --path <path_to_mav0>\n";
+                return 1;
+            }
+            std::string resolved = ov_recorder::resolve_mav0_dir(euroc_path);
+            if (!resolved.empty()) euroc_path = resolved;
         }
+
+        ov_recorder::RecordedDatasetMeta rec_meta = ov_recorder::inspect_recorded_mav0(euroc_path);
+        const bool is_custom_rig_replay = (mode == "replay") || rec_meta.valid;
+        if (is_custom_rig_replay) {
+            init_from_gt = false;
+            if (!mono_explicit && !rec_meta.is_stereo) use_stereo = false;
+            if (rec_meta.image_width > 0) live_w = rec_meta.image_width;
+            if (rec_meta.image_height > 0) live_h = rec_meta.image_height;
+        }
+
         auto cam0_list = load_euroc_cam_csv(euroc_path + "/cam0/data.csv");
         auto cam1_list = load_euroc_cam_csv(euroc_path + "/cam1/data.csv");
         auto imu_list  = load_euroc_imu_csv(euroc_path + "/imu0/data.csv");
@@ -1773,41 +2373,83 @@ int main(int argc, char** argv) {
             cam1_by_ns[k_ns] = kv.second;
         }
 
-        VioManagerOptions params = make_euroc_params(use_stereo);
+        VioManagerOptions params = is_custom_rig_replay
+            ? make_live_custom_params(
+                  use_stereo, live_w, live_h,
+                  calib_yaml_path.empty() ? rec_meta.stereo_calib_path : calib_yaml_path,
+                  rec_meta.cam_imu_calib_path)
+            : make_euroc_params(use_stereo, true, calib_online);
+        if (init_thresh_override >= 0.0) {
+            params.init_imu_thresh = init_thresh_override;
+        }
         VioManager sys(params);
         OpenVinsDashboard gui;
-        std::string bb_tag = custom_tag.empty() ? (use_stereo ? "euroc_stereo_imu" : "euroc_mono_imu") : custom_tag;
+        std::string default_tag = is_custom_rig_replay
+            ? (use_stereo ? "replay_stereo_imu" : "replay_mono_imu")
+            : (use_stereo ? "euroc_stereo_imu" : "euroc_mono_imu");
+        std::string bb_tag = custom_tag.empty() ? default_tag : custom_tag;
         std::unique_ptr<ov_blackbox::OpenVinsBlackboxLogger> blackbox;
         if (enable_blackbox) {
             blackbox = std::make_unique<ov_blackbox::OpenVinsBlackboxLogger>(blackbox_out_dir, bb_tag, euroc_path);
         }
 
-        std::printf("[OpenVINS-Win] Loaded EuRoC: cam0=%zu, cam1=%zu, imu0=%zu, gt=%zu (%s)\n",
+        std::printf("[OpenVINS-Win] Loaded %s: cam0=%zu, cam1=%zu, imu0=%zu, gt=%zu (%s | %s%s)\n",
+                    is_custom_rig_replay ? "Recorded Hardware Dataset" : "EuRoC",
                     cam0_list.size(), cam1_list.size(), imu_list.size(), gt_states.size(),
-                    use_stereo ? "Stereo+IMU" : "Mono+IMU");
+                    use_stereo ? "Stereo+IMU" : "Mono+IMU",
+                    init_from_gt ? "GT-Init" : "Cold-Init",
+                    replay_realtime ? ", RealTime-Paced" : ", MaxSpeed");
+
+        // P5: Locate first on-disk camera frame first and skip orphan pre-clip IMU samples
+        auto file_exists_fast = [](const std::string& p) -> bool {
+            std::ifstream fs(p, std::ios::binary);
+            return fs.good();
+        };
+        size_t first_valid_cam_i = 0;
+        bool found_valid_cam = false;
+        for (size_t i = 0; i < cam0_list.size(); ++i) {
+            if (!file_exists_fast(euroc_path + "/cam0/data/" + cam0_list[i].second)) continue;
+            if (use_stereo) {
+                int64_t k_ns = static_cast<int64_t>(std::llround(cam0_list[i].first * 1e9));
+                auto it1 = cam1_by_ns.lower_bound(k_ns - 2000000);
+                if (it1 == cam1_by_ns.end() || std::llabs(it1->first - k_ns) > 5000000) continue;
+                if (!file_exists_fast(euroc_path + "/cam1/data/" + it1->second)) continue;
+            }
+            first_valid_cam_i = i;
+            found_valid_cam = true;
+            break;
+        }
 
         size_t imu_idx = 0;
+        if (found_valid_cam) {
+            // In cold-init mode, start IMU & camera streams simultaneously at t_cam0 to measure real cold-start convergence time
+            double pre_imu_lead = init_from_gt ? (params.init_window_time + 0.10) : 0.05;
+            double min_imu_ts = cam0_list[first_valid_cam_i].first - pre_imu_lead;
+            while (imu_idx < imu_list.size() && imu_list[imu_idx].ts_sec < min_imu_ts) {
+                imu_idx++;
+            }
+            if (first_valid_cam_i > 0 || imu_idx > 0) {
+                std::printf("[OpenVINS-Win] Skipped %zu missing camera entries & %zu orphan pre-clip IMU samples before t=%.3f s\n",
+                            first_valid_cam_i, imu_idx, cam0_list[first_valid_cam_i].first);
+            }
+        }
+
         int frame_cnt = 0;
         double err_sq_sum = 0.0;
         int err_cnt = 0;
         double proc_ms_sum = 0.0;
-        Eigen::Vector3d gt_offset = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d R_gt_to_est_yaw = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d gt_p0 = Eigen::Vector3d::Zero();
+        Eigen::Vector3d est_p0 = Eigen::Vector3d::Zero();
         bool has_offset = false;
         Eigen::Vector3d last_wm = Eigen::Vector3d::Zero();
         Eigen::Vector3d last_am(0.0, 0.0, 9.81);
 
-        for (size_t i = 0; i < cam0_list.size(); ++i) {
-            double t_cam = cam0_list[i].first;
+        const double replay_t0_cam = found_valid_cam ? cam0_list[first_valid_cam_i].first : 0.0;
+        const auto replay_wall_t0 = std::chrono::steady_clock::now();
 
-            // Feed all IMU samples up to slightly past t_cam so RK4 interpolation has bracket
-            int imu_fed = 0;
-            while (imu_idx < imu_list.size() && imu_list[imu_idx].ts_sec <= t_cam + 0.006) {
-                last_wm = imu_list[imu_idx].wm;
-                last_am = imu_list[imu_idx].am;
-                sys.feed_measurement_imu(imu_list[imu_idx].ts_sec, last_wm, last_am);
-                imu_idx++;
-                imu_fed++;
-            }
+        for (size_t i = first_valid_cam_i; i < cam0_list.size(); ++i) {
+            double t_cam = cam0_list[i].first;
 
             cv::Mat img0 = cv::imread(euroc_path + "/cam0/data/" + cam0_list[i].second, cv::IMREAD_GRAYSCALE);
             if (img0.empty()) continue;
@@ -1821,11 +2463,32 @@ int main(int argc, char** argv) {
                 if (img1.empty()) continue;
             }
 
+            if (replay_realtime && i > first_valid_cam_i) {
+                double target_elapsed = (t_cam - replay_t0_cam) / replay_speed;
+                double wall_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - replay_wall_t0).count();
+                if (target_elapsed > wall_elapsed + 0.002) {
+                    std::this_thread::sleep_for(std::chrono::duration<double>(target_elapsed - wall_elapsed));
+                }
+            }
+
+            // Feed IMU samples for verified on-disk image frames with +60ms post-init lookahead so positive calib_dt up to +45ms never starves Propagator
+            const double cur_dt_off = sys.get_state()->_calib_dt_CAMtoIMU->value()(0);
+            const double imu_lookahead = sys.initialized() ? std::max(cur_dt_off + 0.015, 0.060) : (std::max(cur_dt_off, 0.0) + 0.008);
+            int imu_fed = 0;
+            while (imu_idx < imu_list.size() && imu_list[imu_idx].ts_sec <= t_cam + imu_lookahead) {
+                last_wm = imu_list[imu_idx].wm;
+                last_am = imu_list[imu_idx].am;
+                sys.feed_measurement_imu(imu_list[imu_idx].ts_sec, last_wm, last_am);
+                gui.push_imu_sample(last_am, last_wm);
+                imu_idx++;
+                imu_fed++;
+            }
+
             Eigen::Matrix<double, 17, 1> gt_state = Eigen::Matrix<double, 17, 1>::Zero();
             bool has_gt = get_gt_state_fast(t_cam, gt_state, gt_states);
 
             auto t0 = std::chrono::steady_clock::now();
-            if (!sys.initialized() && has_gt) {
+            if (!sys.initialized() && init_from_gt && has_gt) {
                 sys.initialize_with_gt(gt_state);
                 continue;
             }
@@ -1843,12 +2506,20 @@ int main(int argc, char** argv) {
             }
 
             Eigen::Vector3d gt_p = gt_state.block(5, 0, 3, 1);
+            Eigen::Vector3d gt_p_vis = gt_p;
             if (sys.initialized() && has_gt) {
                 if (!has_offset) {
-                    gt_offset = gt_p - sys.get_state()->_imu->pos();
+                    Eigen::Matrix3d R_GtoI_gt = quat_2_Rot(gt_state.block(1, 0, 4, 1));
+                    Eigen::Matrix3d M = sys.get_state()->_imu->Rot().transpose() * R_GtoI_gt;
+                    double dyaw = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
+                    double cy = std::cos(dyaw), sy = std::sin(dyaw);
+                    R_gt_to_est_yaw << cy, -sy, 0.0, sy, cy, 0.0, 0.0, 0.0, 1.0;
+                    gt_p0 = gt_p;
+                    est_p0 = sys.get_state()->_imu->pos();
                     has_offset = true;
                 }
-                double e = (sys.get_state()->_imu->pos() - (gt_p - gt_offset)).norm();
+                gt_p_vis = R_gt_to_est_yaw * (gt_p - gt_p0) + est_p0;
+                double e = (sys.get_state()->_imu->pos() - gt_p_vis).norm();
                 err_sq_sum += e * e;
                 err_cnt++;
             }
@@ -1857,63 +2528,114 @@ int main(int argc, char** argv) {
             double fps = 1000.0 / std::max(0.5, proc_ms);
             if (frame_cnt % 20 == 0 || frame_cnt == 1) {
                 Eigen::Vector3d p = sys.get_state()->_imu->pos();
-                double rmse_cm = (err_cnt > 0) ? std::sqrt(err_sq_sum / err_cnt) * 100.0 : 0.0;
-                std::printf("  EuRoC [%4d] | Init: %d | Pos: [%+6.2f, %+6.2f, %+6.2f]m | %.2f ms (Avg %.2f ms, %.1f FPS) | ATE RMSE: %.2f cm\n",
-                            frame_cnt, sys.initialized() ? 1 : 0, p.x(), p.y(), p.z(), proc_ms, avg_ms, 1000.0 / std::max(0.5, avg_ms), rmse_cm);
+                if (is_custom_rig_replay) {
+                    Eigen::Matrix3d R_cam_w = Eigen::Matrix3d::Identity();
+                    Eigen::Vector3d rpy = Eigen::Vector3d::Zero();
+                    extract_cam_rig_pose_and_rpy(sys.get_state(), sys.initialized(), R_cam_w, rpy);
+                    std::printf("  Replay [%4d/%4zu] | Init: %d | ZUPT: %d | SLAM: %2zu | Pos: [%+6.3f, %+6.3f, %+6.3f]m | RPY: (%+5.1f, %+5.1f, %+5.1f) | VIO: %.2f ms\n",
+                                frame_cnt, cam0_list.size(), sys.initialized() ? 1 : 0, sys.is_zupt_active() ? 1 : 0,
+                                sys.get_state()->_features_SLAM.size(), p.x(), p.y(), p.z(), rpy.x(), rpy.y(), rpy.z(), proc_ms);
+                } else {
+                    double rmse_cm = (err_cnt > 0) ? std::sqrt(err_sq_sum / err_cnt) * 100.0 : 0.0;
+                    std::printf("  EuRoC [%4d] | Init: %d | Pos: [%+6.2f, %+6.2f, %+6.2f]m | %.2f ms (Avg %.2f ms, %.1f FPS) | ATE RMSE: %.2f cm\n",
+                                frame_cnt, sys.initialized() ? 1 : 0, p.x(), p.y(), p.z(), proc_ms, avg_ms, 1000.0 / std::max(0.5, avg_ms), rmse_cm);
+                }
             }
 
             if (!headless) {
-                if (!gui.render(sys, use_stereo ? "EuRoC Stereo+IMU" : "EuRoC Mono+IMU",
-                                frame_cnt, proc_ms, fps, imu_fed, has_gt ? &gt_p : nullptr))
+                const std::string gui_label = is_custom_rig_replay
+                    ? (use_stereo ? "REPLAY Stereo+IMU" : "REPLAY Mono+IMU")
+                    : (use_stereo ? "EuRoC Stereo+IMU" : "EuRoC Mono+IMU");
+                if (!gui.render(sys, gui_label,
+                                frame_cnt, proc_ms, fps, imu_fed, (has_gt && has_offset) ? &gt_p_vis : nullptr))
                     break;
             }
             if (max_frames > 0 && frame_cnt >= max_frames) break;
         }
 
-        double final_rmse_cm = (err_cnt > 0) ? std::sqrt(err_sq_sum / err_cnt) * 100.0 : 0.0;
         double avg_ms = (frame_cnt > 0) ? (proc_ms_sum / frame_cnt) : 0.0;
-        std::printf("[OpenVINS-Win] EuRoC Complete: %d frames | Avg %.2f ms/frame (%.1f FPS) | ATE RMSE = %.2f cm\n",
-                    frame_cnt, avg_ms, (avg_ms > 0.0 ? 1000.0 / avg_ms : 0.0), final_rmse_cm);
+        if (is_custom_rig_replay) {
+            Eigen::Vector3d fp = sys.get_state()->_imu->pos();
+            std::printf("[OpenVINS-Replay] Complete: %d frames | Avg %.2f ms/frame (%.1f compute FPS) | Final Pos: [%+.3f, %+.3f, %+.3f]m\n",
+                        frame_cnt, avg_ms, (avg_ms > 0.0 ? 1000.0 / avg_ms : 0.0), fp.x(), fp.y(), fp.z());
+        } else {
+            double final_rmse_cm = (err_cnt > 0) ? std::sqrt(err_sq_sum / err_cnt) * 100.0 : 0.0;
+            std::printf("[OpenVINS-Win] EuRoC Complete: %d frames | Avg %.2f ms/frame (%.1f FPS) | ATE RMSE = %.2f cm\n",
+                        frame_cnt, avg_ms, (avg_ms > 0.0 ? 1000.0 / avg_ms : 0.0), final_rmse_cm);
+        }
         return 0;
     }
 
     // ------------------------------------------------------------------------
-    // MODE 3: Live Hardware Mode (USB Stereo/Mono Camera + 200Hz WitMotion IMU)
+    // MODE 3 & MODE 4: Live Hardware VIO (live) & Dedicated Dataset Recorder (record)
     // ------------------------------------------------------------------------
-    if (mode == "live") {
+    if (mode == "live" || mode == "record") {
         bool live_stereo = use_stereo;
 
         WitMotionImuDriver imu(imu_port, imu_baud);
-        if (!imu.start()) {
-            std::cerr << "[ERROR] Could not connect to WitMotion IMU (tried " << imu_port
-                      << " and COM3..COM8 @ " << imu_baud << "/9600 baud).\n";
-            return 1;
+        bool imu_ok = imu.start();
+        if (imu_ok) {
+            std::printf("[OpenVINS-Win] Connected WitMotion IMU on %s @ %d baud.\n",
+                        imu.port().c_str(), imu.baud());
+            std::fflush(stdout);
         }
-        std::printf("[OpenVINS-Win] Connected WitMotion IMU on %s @ %d baud.\n",
-                    imu.port().c_str(), imu.baud());
+
+        {
+            auto backends = cv::videoio_registry::getCameraBackends();
+            std::printf("[OpenVINS-Win] OpenCV camera backends:");
+            for (auto b : backends) std::printf(" %s", cv::videoio_registry::getBackendName(b).c_str());
+            std::printf("\n");
+            std::fflush(stdout);
+        }
 
         auto try_open_cam = [&](int idx, cv::VideoCapture& out_cap, cv::Mat& sample_frame) -> bool {
             cv::VideoCapture c;
+            int used_api = cv::CAP_ANY;
 #ifdef _WIN32
             bool ok = c.open(idx, cv::CAP_DSHOW);
-            if (!ok) ok = c.open(idx);
+            if (ok && c.isOpened()) used_api = cv::CAP_DSHOW;
+            if (!ok || !c.isOpened()) {
+                ok = c.open(idx, cv::CAP_MSMF);
+                if (ok && c.isOpened()) used_api = cv::CAP_MSMF;
+            }
+            if (!ok || !c.isOpened()) {
+                ok = c.open(idx);
+                used_api = cv::CAP_ANY;
+            }
 #else
             bool ok = c.open(idx);
 #endif
             if (!ok || !c.isOpened()) return false;
+            const int mjpg_fcc = cv::VideoWriter::fourcc('M', 'J', 'P', 'G');
             c.set(cv::CAP_PROP_BUFFERSIZE, 1);
-            c.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+            c.set(cv::CAP_PROP_FOURCC, mjpg_fcc);
             c.set(cv::CAP_PROP_FRAME_WIDTH, live_stereo ? live_w * 2 : live_w);
             c.set(cv::CAP_PROP_FRAME_HEIGHT, live_h);
-            c.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+            c.set(cv::CAP_PROP_FOURCC, mjpg_fcc);
             c.set(cv::CAP_PROP_FPS, 30);
-            c.set(cv::CAP_PROP_BACKLIGHT, 0);
+
+            // Restore clean hardware auto-exposure (eliminates dark high-gain shot noise from forced -6 exposure)
+#ifdef _WIN32
+            const double auto_ae = (used_api == cv::CAP_DSHOW) ? 0.75 : 3.0;
+#else
+            const double auto_ae = 3.0;
+#endif
+            c.set(cv::CAP_PROP_AUTO_EXPOSURE, auto_ae);
 
             cv::Mat f;
-            for (int w = 0; w < 5; ++w) c.read(f);
+            for (int w = 0; w < 6; ++w) c.read(f);
             if (f.empty()) return false;
+
+            cv::Mat f_gray;
+            if (f.channels() == 3) cv::cvtColor(f, f_gray, cv::COLOR_BGR2GRAY);
+            else if (f.channels() == 4) cv::cvtColor(f, f_gray, cv::COLOR_BGRA2GRAY);
+            else f_gray = f;
+            double mean_luma = cv::mean(f_gray)[0];
+
+            std::printf("[OpenVINS-Win] Probed Camera #%d (%s): %dx%d | target=30fps (reported %.1f) | exp=hardware_auto | luma=%.1f\n",
+                        idx, c.getBackendName().c_str(), f.cols, f.rows, c.get(cv::CAP_PROP_FPS), mean_luma);
+            std::fflush(stdout);
             if (live_stereo && f.cols < 2 * f.rows) {
-                // Reject 4:3 / 16:9 monocular webcam when looking for side-by-side stereo
                 return false;
             }
             sample_frame = f;
@@ -1923,7 +2645,7 @@ int main(int argc, char** argv) {
 
         std::vector<int> cam_cands;
         if (cam_explicit) cam_cands.push_back(cam_id);
-        for (int idx : {1, 0, 2, 3}) {
+        for (int idx : {1, 0, 2, 3, 4, 5}) {
             bool seen = false;
             for (int s : cam_cands) if (s == idx) { seen = true; break; }
             if (!seen) cam_cands.push_back(idx);
@@ -1942,12 +2664,113 @@ int main(int argc, char** argv) {
                 break;
             }
         }
+        if (!imu_ok) {
+            std::cerr << "[ERROR] Could not connect to WitMotion IMU (scanned active OS COM ports @ multiple bauds).\n";
+            return 1;
+        }
         if (opened_cam_id < 0 || !cap.isOpened()) {
             std::cerr << "[ERROR] Failed to open " << (live_stereo ? "side-by-side stereo" : "USB")
-                      << " camera (tried index " << cam_id << " and 0..3).\n";
+                      << " camera (tried index " << cam_id << " and 0..5).\n";
             return 1;
         }
 
+        AsyncCameraDriver cam_driver(std::move(cap), live_stereo, live_w, live_h, [&imu]() {
+            return imu.now_rel_sec();
+        });
+        cam_driver.start();
+
+        // Synchronize camera & IMU clocks and purge stale serial packets buffered during UVC probing
+        {
+            CameraFramePacket warmup_pkt;
+            if (cam_driver.pop_next(warmup_pkt, 2000)) {
+                const size_t purged = imu.discard_older_than(warmup_pkt.timestamp - 0.040);
+                std::printf("[OpenVINS-Win] Camera stream synchronized at t=%.3fs (purged %zu stale startup IMU samples).\n",
+                            warmup_pkt.timestamp, purged);
+                std::fflush(stdout);
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // MODE 4: Dedicated Zero-Overhead Hardware Recorder (--mode record)
+        // --------------------------------------------------------------------
+        if (mode == "record") {
+            std::string target_rec_dir = !record_dir.empty() ? record_dir : euroc_path;
+            ov_recorder::LiveDatasetRecorder recorder;
+            if (!recorder.start(datasets_root, target_rec_dir, custom_tag, live_stereo, live_w, live_h,
+                                opened_cam_id, imu.port(), imu.baud(), calib_yaml_path)) {
+                cam_driver.stop();
+                imu.stop();
+                return 1;
+            }
+
+            const char* kRecWin = "OpenVINS Hardware Dataset Recorder";
+            if (!headless) {
+                cv::namedWindow(kRecWin, cv::WINDOW_NORMAL);
+                cv::resizeWindow(kRecWin, 1320, 580);
+            }
+            std::printf("[Recorder] Capturing Camera #%d (%dx%d %s) + WitMotion IMU (%s @ %d).\n",
+                        opened_cam_id, live_w, live_h, live_stereo ? "Stereo" : "Mono", imu.port().c_str(), imu.baud());
+            std::printf("[Recorder] Controls: SPACE = Pause/Resume | 'q' or ESC = Finish & Save Dataset.\n");
+            std::fflush(stdout);
+
+            std::deque<Eigen::Vector3d> acc_hist, gyro_hist;
+            auto wall_t0 = std::chrono::steady_clock::now();
+            int rec_loop_frames = 0;
+            cv::Mat last_rec_canvas;
+
+            while (true) {
+                CameraFramePacket pkt;
+                if (!cam_driver.pop_next(pkt, 500)) continue;
+                imu.wait_until_ts(pkt.timestamp + 0.006, 12);
+
+                auto imus = imu.pop_all();
+                for (const auto& m : imus) {
+                    recorder.push_imu(m.timestamp, m.wm, m.am);
+                    acc_hist.push_back(m.am);
+                    gyro_hist.push_back(m.wm);
+                    if (acc_hist.size() > 180) acc_hist.pop_front();
+                    if (gyro_hist.size() > 180) gyro_hist.pop_front();
+                }
+                recorder.push_frame(pkt.timestamp, pkt.img0, pkt.img1);
+                rec_loop_frames++;
+
+                const double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_t0).count();
+                if (rec_loop_frames % 20 == 0 || rec_loop_frames == 1) {
+                    std::printf("  [REC %5.1fs] Saved Frames: %4llu (Queue: %d) | Saved IMUs: %5llu | Cam: %4.1fHz | IMU: %5.1fHz%s\n",
+                                recorder.recorded_duration_sec(),
+                                static_cast<unsigned long long>(recorder.written_frames()),
+                                recorder.queued_frames(),
+                                static_cast<unsigned long long>(recorder.written_imu()),
+                                cam_driver.capture_fps(), imu.imu_rate_hz(),
+                                recorder.is_paused() ? " [PAUSED]" : "");
+                    std::fflush(stdout);
+                }
+
+                if (!headless) {
+                    last_rec_canvas = ov_recorder::build_record_studio_canvas(
+                        pkt.img0, pkt.img1, live_stereo, acc_hist, gyro_hist,
+                        recorder, cam_driver.capture_fps(), imu.imu_rate_hz(), wall_s);
+                    cv::imshow(kRecWin, last_rec_canvas);
+                    int key = cv::waitKey(1) & 0xFF;
+                    if (key == ' ') recorder.set_paused(!recorder.is_paused());
+                    if (key == 'q' || key == 'Q' || key == 27) break;
+                }
+                if (max_frames > 0 && static_cast<int>(recorder.written_frames()) >= max_frames) break;
+                if (record_duration_s > 0.0 && recorder.recorded_duration_sec() >= record_duration_s) break;
+            }
+
+            cam_driver.stop();
+            imu.stop();
+            recorder.stop();
+            if (!save_preview_path.empty() && !last_rec_canvas.empty()) {
+                cv::imwrite(save_preview_path, last_rec_canvas);
+            }
+            return 0;
+        }
+
+        // --------------------------------------------------------------------
+        // MODE 3: Live Hardware OpenVINS VIO (with optional --record background recording)
+        // --------------------------------------------------------------------
         VioManagerOptions params = make_live_custom_params(live_stereo, live_w, live_h, calib_yaml_path);
         if (init_thresh_override >= 0.0) {
             params.init_imu_thresh = init_thresh_override;
@@ -1960,20 +2783,26 @@ int main(int argc, char** argv) {
             blackbox = std::make_unique<ov_blackbox::OpenVinsBlackboxLogger>(blackbox_out_dir, bb_tag, "live_usb_witmotion");
         }
 
-        std::printf("[OpenVINS-Win] Live Camera #%d started (raw %dx%d -> per-eye %dx%d, %s).\n",
-                    opened_cam_id, first_probe.cols, first_probe.rows, live_w, live_h,
-                    live_stereo ? "Stereo+IMU" : "Mono+IMU");
-        std::printf("[OpenVINS-Win] Official OpenVINS VIO active: hold steady ~0.8s, then move camera to initialize! Press 'q' to quit.\n");
-        std::fflush(stdout);
+        std::unique_ptr<ov_recorder::LiveDatasetRecorder> bg_recorder;
+        if (enable_record) {
+            bg_recorder = std::make_unique<ov_recorder::LiveDatasetRecorder>();
+            if (!bg_recorder->start(datasets_root, record_dir, custom_tag, live_stereo, live_w, live_h,
+                                    opened_cam_id, imu.port(), imu.baud(), calib_yaml_path)) {
+                bg_recorder.reset();
+            }
+        }
 
-        AsyncCameraDriver cam_driver(std::move(cap), live_stereo, live_w, live_h, [&imu]() {
-            return imu.now_rel_sec();
-        });
-        cam_driver.start();
+        std::printf("[OpenVINS-Win] Live Camera #%d started (raw %dx%d -> per-eye %dx%d, %s%s).\n",
+                    opened_cam_id, first_probe.cols, first_probe.rows, live_w, live_h,
+                    live_stereo ? "Stereo+IMU" : "Mono+IMU",
+                    bg_recorder ? ", +Recording" : "");
+        std::printf("[OpenVINS-Win] VIO active: hold steady ~0.65s for instant stereo init (or move smoothly)! Press 'q' to quit.\n");
+        std::fflush(stdout);
 
         int frame_cnt = 0;
         auto t_fps = std::chrono::steady_clock::now();
-        double smooth_fps = 30.0;
+        auto live_wall_t0 = t_fps;
+        double smooth_fps = 15.0;
         Eigen::Vector3d last_wm = Eigen::Vector3d::Zero();
         Eigen::Vector3d last_am(0.0, 0.0, 9.81);
         Eigen::Matrix<double, 17, 1> dummy_gt = Eigen::Matrix<double, 17, 1>::Zero();
@@ -1984,7 +2813,6 @@ int main(int argc, char** argv) {
             if (!cam_driver.pop_next(pkt, 500)) continue;
             const double t_cam = pkt.timestamp;
 
-            // Wait cleanly (sub-millisecond wakeup, no blind sleep) until IMU stream brackets t_cam + dt_camimu
             const double cur_dt = sys.get_state()->_calib_dt_CAMtoIMU->value()(0);
             imu.wait_until_ts(t_cam + cur_dt + 0.006, 12);
 
@@ -1992,11 +2820,14 @@ int main(int argc, char** argv) {
             for (const auto& m : imus) {
                 last_wm = m.wm;
                 last_am = m.am;
+                if (bg_recorder) bg_recorder->push_imu(m.timestamp, m.wm, m.am);
                 sys.feed_measurement_imu(m.timestamp, m.wm, m.am);
                 gui.push_imu_sample(m.am, m.wm);
             }
+            if (bg_recorder) {
+                bg_recorder->push_frame(t_cam, pkt.img0, pkt.img1);
+            }
 
-            // Pure official OpenVINS stereo / monocular VIO update (zero external EKF overrides)
             auto t0 = std::chrono::steady_clock::now();
             if (live_stereo && !pkt.img1.empty()) {
                 sys.feed_measurement_stereo(t_cam, pkt.img0, pkt.img1, 0, 1);
@@ -2029,7 +2860,10 @@ int main(int argc, char** argv) {
             }
 
             if (!headless) {
-                if (!gui.render(sys, live_stereo ? "LIVE Stereo+IMU" : "LIVE Mono+IMU",
+                const std::string live_label = bg_recorder
+                    ? (live_stereo ? "LIVE+REC Stereo+IMU" : "LIVE+REC Mono+IMU")
+                    : (live_stereo ? "LIVE Stereo+IMU" : "LIVE Mono+IMU");
+                if (!gui.render(sys, live_label,
                                 frame_cnt, proc_ms, smooth_fps, static_cast<int>(imus.size()), nullptr, &last_canvas))
                     break;
             } else if (!save_preview_path.empty()) {
@@ -2037,9 +2871,11 @@ int main(int argc, char** argv) {
                                                frame_cnt, proc_ms, smooth_fps, static_cast<int>(imus.size()), nullptr);
             }
             if (max_frames > 0 && frame_cnt >= max_frames) break;
+            if (record_duration_s > 0.0 && std::chrono::duration<double>(now - live_wall_t0).count() >= record_duration_s) break;
         }
         cam_driver.stop();
         imu.stop();
+        if (bg_recorder) bg_recorder->stop();
         if (!save_preview_path.empty() && !last_canvas.empty()) {
             cv::imwrite(save_preview_path, last_canvas);
             std::printf("[OpenVINS-Win] Saved preview snapshot -> %s\n", save_preview_path.c_str());
@@ -2047,6 +2883,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    std::cerr << "[ERROR] Unknown --mode " << mode << " (expected sim, euroc, or live)\n";
+    std::cerr << "[ERROR] Unknown --mode " << mode << " (expected sim, euroc, live, record, or replay)\n";
     return 1;
 }

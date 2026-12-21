@@ -240,7 +240,14 @@ public:
 
         ov_msckf::State* st = sys.get_state();
         bool is_init = sys.initialized();
-        std::string state_str = is_init ? "TRACKING" : "INITIALIZING";
+        bool is_zupt = is_init && sys.is_zupt_active();
+        bool is_watchdog_reset = is_init && (sys.is_recovery_frame() || sys.get_recovery_count() > prev_sys_recovery_count_);
+        if (is_zupt) zupt_frame_count_++;
+        if (is_watchdog_reset) {
+            watchdog_reset_count_++;
+            prev_sys_recovery_count_ = sys.get_recovery_count();
+        }
+        std::string state_str = !is_init ? "INITIALIZING" : (is_watchdog_reset ? "WATCHDOG_RESET" : (is_zupt ? "ZUPT" : "TRACKING"));
 
         Eigen::Vector3d est_p = st->_imu->pos();
         Eigen::Vector4d est_q = st->_imu->quat(); // JPL [qx, qy, qz, qw]
@@ -265,7 +272,19 @@ public:
 
         double step_dist = 0.0;
         if (is_init) {
-            if (has_prev_est_pos_) {
+            if (is_watchdog_reset) {
+                const double raw_snap = has_prev_est_pos_ ? (est_p - prev_est_pos_).norm() : sys.get_last_recovery_snap_m();
+                char rev[384];
+                std::snprintf(
+                    rev, sizeof(rev),
+                    "{\"event\":\"watchdog_reset\",\"recovery_idx\":%d,\"frame_idx\":%d,\"rel_time_s\":%.4f,"
+                    "\"snap_dist_m\":%.5f,\"pre_speed_mps\":%.4f,\"reason\":\"%s\"}",
+                    watchdog_reset_count_, frame_idx, rel_t, raw_snap,
+                    sys.get_last_recovery_pre_speed(), sys.get_last_recovery_reason().c_str()
+                );
+                write_event_line(rev);
+                step_dist = 0.0;
+            } else if (has_prev_est_pos_) {
                 step_dist = (est_p - prev_est_pos_).norm();
                 if (step_dist < 5.0) est_travel_m_ += step_dist;
             }
@@ -273,13 +292,20 @@ public:
             has_prev_est_pos_ = true;
         }
 
+        proc_ms_vec_.push_back(proc_ms);
+        if (!was_init_) {
+            pre_init_cpu_ms_ += proc_ms;
+        }
+
         if (is_init && !was_init_) {
             was_init_ = true;
             init_frame_idx_ = frame_idx;
-            char ev[256];
+            init_wait_s_ = rel_t;
+            init_trigger_ms_ = proc_ms;
+            char ev[320];
             std::snprintf(ev, sizeof(ev),
-                          "{\"event\":\"vio_initialized\",\"frame_idx\":%d,\"rel_time_s\":%.4f}",
-                          frame_idx, rel_t);
+                          "{\"event\":\"vio_initialized\",\"frame_idx\":%d,\"rel_time_s\":%.4f,\"init_cpu_ms\":%.3f,\"trigger_frame_ms\":%.3f}",
+                          frame_idx, rel_t, pre_init_cpu_ms_, init_trigger_ms_);
             write_event_line(ev);
         }
 
@@ -289,8 +315,6 @@ public:
         double acc_norm = last_raw_acc.norm();
         double gyro_degs = last_raw_gyro.norm() * (180.0 / M_PI);
         double inst_fps = 1000.0 / std::max(0.2, proc_ms);
-
-        proc_ms_vec_.push_back(proc_ms);
 
         Eigen::Vector3d gt_p = Eigen::Vector3d::Zero();
         Eigen::Vector3d gt_rpy = Eigen::Vector3d::Zero();
@@ -314,23 +338,34 @@ public:
             last_est_ba_ = ba;
             has_final_bias_gt_ = true;
 
-            if (has_prev_gt_pos_) {
-                double d_gt = (gt_p - prev_gt_pos_).norm();
-                if (d_gt < 5.0) gt_travel_m_ += d_gt;
-            }
-            prev_gt_pos_ = gt_p;
-            has_prev_gt_pos_ = true;
-
             if (is_init) {
+                if (has_prev_gt_pos_) {
+                    double d_gt = (gt_p - prev_gt_pos_).norm();
+                    if (d_gt < 5.0) gt_travel_m_ += d_gt;
+                }
+                prev_gt_pos_ = gt_p;
+                has_prev_gt_pos_ = true;
+
                 if (!has_origin_offset_) {
-                    origin_offset_ = gt_p - est_p;
+                    // 4-DoF gravity-preserving gauge alignment (removes only unobservable global compass yaw & origin, preserving roll/pitch tilt error)
+                    Eigen::Matrix3d M = R_GtoI_est.transpose() * R_GtoI_gt;
+                    double dyaw = std::atan2(M(1, 0) - M(0, 1), M(0, 0) + M(1, 1));
+                    double cy = std::cos(dyaw), sy = std::sin(dyaw);
+                    R_Ggt_to_Gest_yaw_ << cy, -sy, 0.0,
+                                          sy,  cy, 0.0,
+                                          0.0, 0.0, 1.0;
+                    gt_origin_p0_ = gt_p;
+                    est_origin_p0_ = est_p;
+                    init_yaw_align_deg_ = dyaw * (180.0 / M_PI);
                     has_origin_offset_ = true;
                 }
-                Eigen::Vector3d gt_aligned = gt_p - origin_offset_;
+                Eigen::Vector3d gt_aligned = R_Ggt_to_Gest_yaw_ * (gt_p - gt_origin_p0_) + est_origin_p0_;
+                Eigen::Vector3d gt_v_aligned = R_Ggt_to_Gest_yaw_ * gt_v;
+                Eigen::Matrix3d R_Gest_to_I_gt = R_GtoI_gt * R_Ggt_to_Gest_yaw_.transpose();
                 err_d = est_p - gt_aligned;
                 err_3d = err_d.norm();
-                err_rot = so3_geodesic_deg(R_GtoI_est, R_GtoI_gt);
-                err_vel = (est_v - gt_v).norm();
+                err_rot = so3_geodesic_deg(R_GtoI_est, R_Gest_to_I_gt);
+                err_vel = (est_v - gt_v_aligned).norm();
 
                 est_pts_valid_.push_back(est_p);
                 gt_pts_valid_.push_back(gt_aligned);
@@ -435,7 +470,13 @@ private:
                 "  \"is_final\": %s,\n"
                 "  \"total_frames\": %d,\n"
                 "  \"evaluated_gt_frames\": %zu,\n"
+                "  \"zupt_frames\": %d,\n"
+                "  \"watchdog_resets\": %d,\n"
                 "  \"init_frame_idx\": %d,\n"
+                "  \"init_wait_s\": %.4f,\n"
+                "  \"init_cpu_ms\": %.3f,\n"
+                "  \"init_trigger_frame_ms\": %.3f,\n"
+                "  \"init_yaw_align_deg\": %.3f,\n"
                 "  \"duration_s\": %.3f,\n"
                 "  \"est_travel_m\": %.4f,\n"
                 "  \"gt_travel_m\": %.4f,\n"
@@ -466,7 +507,8 @@ private:
                 "}\n",
                 run_id_.c_str(), mode_tag_.c_str(), dataset_name_.c_str(), start_time_iso_.c_str(),
                 is_final ? "true" : "false",
-                frame_count_, raw_ate_vec_.size(), init_frame_idx_, duration_s,
+                frame_count_, raw_ate_vec_.size(), zupt_frame_count_, watchdog_reset_count_, init_frame_idx_,
+                init_wait_s_, pre_init_cpu_ms_, init_trigger_ms_, init_yaw_align_deg_, duration_s,
                 est_travel_m_, gt_travel_m_,
                 raw_s.rmse, raw_s.mean, raw_s.median, raw_s.p95, raw_s.max_val,
                 se3_s.rmse, se3_s.mean, se3_s.median, se3_s.max_val,
@@ -486,7 +528,7 @@ private:
                     "# OpenVINS Blackbox Flight Report (`%s`)\n\n"
                     "- **Mode**: `%s`\n"
                     "- **Dataset**: `%s`\n"
-                    "- **Frames / Duration**: `%d` frames (`%.2f s`)\n"
+                    "- **Frames / Duration**: `%d` frames (`%.2f s`, ZUPT locked: `%d` frames, Watchdog resets: `%d`)\n"
                     "- **Travel Distance**: Est `%.3f m` vs GT `%.3f m`\n\n"
                     "## Accuracy vs Ground Truth\n\n"
                     "| Metric | Value |\n"
@@ -502,7 +544,7 @@ private:
                     "- **Mean / Median Frame Time**: `%.2f ms` / `%.2f ms` (**`%.1f FPS`**)\n"
                     "- **P95 / Max Frame Time**: `%.2f ms` / `%.2f ms`\n",
                     run_id_.c_str(), mode_tag_.c_str(), dataset_name_.c_str(),
-                    frame_count_, duration_s, est_travel_m_, gt_travel_m_,
+                    frame_count_, duration_s, zupt_frame_count_, watchdog_reset_count_, est_travel_m_, gt_travel_m_,
                     raw_s.rmse, raw_s.rmse * 100.0,
                     se3_s.rmse, se3_s.rmse * 100.0,
                     sim3_s.rmse, sim3_s.rmse * 100.0, sim3_scale,
@@ -519,10 +561,12 @@ private:
             FILE* fi = std::fopen(index_path_.c_str(), "a");
             if (fi) {
                 std::fprintf(fi,
-                    "{\"run_id\":\"%s\",\"mode\":\"%s\",\"frames\":%d,\"gt_travel_m\":%.3f,"
+                    "{\"run_id\":\"%s\",\"mode\":\"%s\",\"frames\":%d,\"zupt_frames\":%d,\"watchdog_resets\":%d,"
+                    "\"est_travel_m\":%.3f,\"gt_travel_m\":%.3f,"
                     "\"raw_ate_rmse_m\":%.5f,\"se3_ate_rmse_m\":%.5f,\"sim3_scale\":%.5f,"
                     "\"rot_rmse_deg\":%.3f,\"vel_rmse_mps\":%.4f,\"avg_ms\":%.2f,\"avg_fps\":%.1f}\n",
-                    run_id_.c_str(), mode_tag_.c_str(), frame_count_, gt_travel_m_,
+                    run_id_.c_str(), mode_tag_.c_str(), frame_count_, zupt_frame_count_, watchdog_reset_count_,
+                    est_travel_m_, gt_travel_m_,
                     raw_s.rmse, se3_s.rmse, sim3_scale, rot_s.rmse, vel_s.rmse, ms_s.mean, avg_fps
                 );
                 std::fclose(fi);
@@ -548,7 +592,14 @@ private:
     bool closed_ = false;
 
     int frame_count_ = 0;
+    int zupt_frame_count_ = 0;
+    int watchdog_reset_count_ = 0;
+    int prev_sys_recovery_count_ = 0;
     int init_frame_idx_ = -1;
+    double init_wait_s_ = 0.0;
+    double pre_init_cpu_ms_ = 0.0;
+    double init_trigger_ms_ = 0.0;
+    double init_yaw_align_deg_ = 0.0;
     bool was_init_ = false;
     bool warned_drift_ = false;
 
@@ -565,7 +616,9 @@ private:
     double gt_travel_m_ = 0.0;
 
     bool has_origin_offset_ = false;
-    Eigen::Vector3d origin_offset_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d R_Ggt_to_Gest_yaw_ = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d gt_origin_p0_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d est_origin_p0_ = Eigen::Vector3d::Zero();
 
     bool has_final_bias_gt_ = false;
     Eigen::Vector3d last_gt_bg_ = Eigen::Vector3d::Zero();

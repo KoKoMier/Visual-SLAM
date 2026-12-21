@@ -22,9 +22,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-ROOT = r"C:\Users\14163\Desktop\视觉slam2\OpenVINS-zk-dev (1)\OpenVINS-zk-dev"
-RAW_GT_CSV = r"C:\Users\14163\Desktop\视觉slam\data\EuRoC_MH_01_easy\mav0\state_groundtruth_estimate0\data.csv"
-ARTIFACT_DIR = r"C:\Users\14163\.gemini\antigravity\brain\d8764594-e309-43d9-b53d-88765618a08c"
+ROOT = os.path.dirname(os.path.abspath(__file__))
+RAW_GT_CSV = os.path.join(ROOT, "datasets", "EuRoC_MH_01_easy", "mav0", "state_groundtruth_estimate0", "data.csv")
+ARTIFACT_DIR = os.path.join(ROOT, "outputs", "blackbox_logs")
 
 
 def load_summary_json(path: str) -> dict:

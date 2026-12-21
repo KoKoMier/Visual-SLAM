@@ -5,7 +5,7 @@ num_static_windows: 58
 rot_rmse_deg: 8.4415183417995088e-01
 grav_rmse_mps2: 1.1158045553487031e-01
 dyn_rmse_mps2: 2.2558694907200338e-01
-calib_camimu_dt: -6.2115413175330555e-03
+calib_camimu_dt: -2.0700000000000001e-04
 R_C0toI: !!opencv-matrix
    rows: 3
    cols: 3
