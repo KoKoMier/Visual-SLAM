@@ -23,6 +23,7 @@
 
 
 #include "TrackBase.h"
+#include <opencv2/imgproc.hpp>
 
 
 namespace ov_core {
@@ -44,7 +45,10 @@ namespace ov_core {
         /**
          * @brief Public default constructor
          */
-        TrackKLT() : TrackBase(), threshold(10), grid_x(8), grid_y(5), min_px_dist(30) {}
+        TrackKLT() : TrackBase(), threshold(10), grid_x(8), grid_y(5), min_px_dist(30) {
+            clahe_0_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+            clahe_1_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+        }
 
         /**
          * @brief Public constructor with configuration variables
@@ -56,7 +60,10 @@ namespace ov_core {
          * @param minpxdist features need to be at least this number pixels away from each other
          */
         explicit TrackKLT(int numfeats, int numaruco, int fast_threshold, int gridx, int gridy, int minpxdist) :
-                 TrackBase(numfeats, numaruco), threshold(fast_threshold), grid_x(gridx), grid_y(gridy), min_px_dist(minpxdist) {}
+                 TrackBase(numfeats, numaruco), threshold(fast_threshold), grid_x(gridx), grid_y(gridy), min_px_dist(minpxdist) {
+            clahe_0_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+            clahe_1_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+        }
 
 
         /**
@@ -184,6 +191,10 @@ namespace ov_core {
 
         // Last set of image pyramids
         std::map<size_t, std::vector<cv::Mat>> img_pyramid_last;
+
+        // Persistent per-eye CLAHE instances (avoids re-creating LUT buffers every stereo frame)
+        cv::Ptr<cv::CLAHE> clahe_0_;
+        cv::Ptr<cv::CLAHE> clahe_1_;
 
     };
 

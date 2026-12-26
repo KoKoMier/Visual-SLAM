@@ -39,13 +39,15 @@ log-riscv.txt
 # Exclude all runtime logs & outputs
 /outputs/
 
-# Track EuRoC_MH_01_easy and only the two selected recorded datasets (104927 & 122056)
+# Track EuRoC_MH_01_easy and the three selected recorded datasets (104927, 122056, 163030)
 /datasets/recorded/*
 !/datasets/recorded/latest_recording.txt
 !/datasets/recorded/rec_20261220_104927_stereo_imu
 !/datasets/recorded/rec_20261220_104927_stereo_imu/**
 !/datasets/recorded/rec_20261220_122056_stereo_imu
 !/datasets/recorded/rec_20261220_122056_stereo_imu/**
+!/datasets/recorded/rec_20261226_163030_stereo_imu
+!/datasets/recorded/rec_20261226_163030_stereo_imu/**
 
 # Python cache
 __pycache__/

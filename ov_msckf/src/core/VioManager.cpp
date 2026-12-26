@@ -604,11 +604,11 @@ VioManager::VioManager(VioManagerOptions& params_) {
 
     state = new State(params.state_options);
 
-    // On UVC rolling-shutter stereo rigs whose offline cam_imu_calib.yaml stores VSYNC start-of-exposure (-6.2 ms),
-    // warm-start state->_calib_dt_CAMtoIMU directly at physical mid-exposure + USB grab delay (+8.1 ms) so the
-    // very first fast whip turn after stationary startup (e.g. 122056 F125) has accurate gyro-seeded KLT & dt!
+    // On UVC rolling-shutter stereo rigs whose offline cam_imu_calib.yaml stores VSYNC start-of-exposure (< -3.0 ms, e.g. -6.2 ms),
+    // warm-start state->_calib_dt_CAMtoIMU directly at physical mid-exposure + USB grab delay (+4.8..+8.1 ms).
+    // Do NOT add +0.5*RS when offline calib_camimu_dt is already calibrated near mid-exposure (e.g. -0.2 ms in cam_imu_calib.yaml)!
     double init_camimu_dt = params.calib_camimu_dt;
-    if (params.has_offline_camimu_dt && params.enable_rot_jump_guard && params.rolling_shutter_dt_sec >= 0.015 && params.calib_camimu_dt < 0.0) {
+    if (params.has_offline_camimu_dt && params.enable_rot_jump_guard && params.rolling_shutter_dt_sec >= 0.015 && params.calib_camimu_dt < -0.003) {
         init_camimu_dt = std::clamp(
             params.calib_camimu_dt + 0.50 * params.rolling_shutter_dt_sec,
             params.calib_dt_min_sec,
@@ -713,7 +713,7 @@ void VioManager::seed_klt_with_gyro_prior(double timestamp, const std::vector<si
     if (klt != nullptr && propagator != nullptr && state != nullptr &&
         last_klt_track_timestamp >= 0.0 &&
         timestamp > last_klt_track_timestamp &&
-        (timestamp - last_klt_track_timestamp) < 0.30) {
+        (timestamp - last_klt_track_timestamp) < 0.65) {
         const auto& imu_buf = propagator->get_imu_data();
         const double t_off = state->_calib_dt_CAMtoIMU->value()(0);
         const double t0 = last_klt_track_timestamp + t_off;
@@ -771,14 +771,6 @@ void VioManager::feed_measurement_stereo(double timestamp, cv::Mat& img0, cv::Ma
     rT1 = GET_TIMING;
     assert(cam_id0!=cam_id1);
 
-    if (params.use_stereo && params.enable_stereo_anchor_reloc) {
-        latest_stereo_img0_ = img0;
-        latest_stereo_img1_ = img1;
-        latest_stereo_cid0_ = cam_id0;
-        latest_stereo_cid1_ = cam_id1;
-        latest_stereo_ts_   = timestamp;
-    }
-
     seed_klt_with_gyro_prior(timestamp, {cam_id0, cam_id1});
 
     if(params.use_stereo) {
@@ -793,6 +785,24 @@ void VioManager::feed_measurement_stereo(double timestamp, cv::Mat& img0, cv::Ma
 #endif
         t_l.join();
         t_r.join();
+    }
+
+    if (params.use_stereo && params.enable_stereo_anchor_reloc) {
+        cv::Mat cl0, cl1;
+        if (trackFEATS != nullptr &&
+            trackFEATS->get_last_image(cam_id0, cl0) &&
+            trackFEATS->get_last_image(cam_id1, cl1)) {
+            latest_stereo_img0_ = cl0;
+            latest_stereo_img1_ = cl1;
+            latest_stereo_already_clahe_ = true;
+        } else {
+            latest_stereo_img0_ = img0;
+            latest_stereo_img1_ = img1;
+            latest_stereo_already_clahe_ = false;
+        }
+        latest_stereo_cid0_ = cam_id0;
+        latest_stereo_cid1_ = cam_id1;
+        latest_stereo_ts_   = timestamp;
     }
 
     if(trackARUCO != nullptr) {
@@ -903,10 +913,10 @@ bool VioManager::try_to_initialize() {
                         q_GtoI0 = rot_2_quat(Ro_rec);
 
                         if (params.has_calib_imu_biases) {
-                            const bool dead_still = (w_std_rec < 0.010) &&
-                                                    (a_std_rec < 0.10) &&
-                                                    ((w_avg_rec - params.init_bg_prior).norm() < 0.003);
-                            b_w0 = dead_still ? (0.88 * params.init_bg_prior + 0.12 * w_avg_rec) : params.init_bg_prior;
+                            const bool dead_still = (w_std_rec < 0.022) &&
+                                                    (a_std_rec < 0.14) &&
+                                                    ((w_avg_rec - params.init_bg_prior).norm() < 0.015);
+                            b_w0 = dead_still ? (0.55 * params.init_bg_prior + 0.45 * w_avg_rec) : params.init_bg_prior;
                             b_a0 = params.init_ba_prior;
                         } else {
                             for (int c = 0; c < 3; ++c) {
@@ -965,6 +975,15 @@ bool VioManager::try_to_initialize() {
     state->_Cov.block<3, 3>(imu_id + 6, imu_id + 6)  = (sig_vel * sig_vel) * Eigen::Matrix3d::Identity();
     state->_Cov.block<3, 3>(imu_id + 9, imu_id + 9)  = (sig_bg * sig_bg) * Eigen::Matrix3d::Identity();
     state->_Cov.block<3, 3>(imu_id + 12, imu_id + 12) = (sig_ba * sig_ba) * Eigen::Matrix3d::Identity();
+    if (state->_options.do_calib_camera_timeoffset && state->_calib_dt_CAMtoIMU != nullptr) {
+        const int dt_id = state->_calib_dt_CAMtoIMU->id();
+        if (dt_id >= 0 && dt_id < state->_Cov.rows()) {
+            const double sig_dt = 0.0075; // 7.5 ms physical USB phase prior (replaces 31.6 ms uninitialized default)
+            state->_Cov.row(dt_id).setZero();
+            state->_Cov.col(dt_id).setZero();
+            state->_Cov(dt_id, dt_id) = sig_dt * sig_dt;
+        }
+    }
 
     state->_timestamp = time0;
     startup_time = time0;
@@ -1292,7 +1311,9 @@ void VioManager::do_feature_propagate_update(double timestamp) {
     double frame_astd_mps2 = 0.0;
     double window_adyn_span_mps2 = 0.0;
     Eigen::Vector3d a_mean_frame_saved = Eigen::Vector3d::Zero();
+    Eigen::Vector3d w_raw_mean_frame = Eigen::Vector3d::Zero();
     bool has_a_mean_frame = false;
+    bool has_w_raw_frame = false;
     {
         const auto &imu_buf = propagator->get_imu_data();
         const double t_off = state->_calib_dt_CAMtoIMU->value()(0);
@@ -1304,6 +1325,7 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         const Eigen::Vector3d ba_cur = state->_imu->bias_a();
         double w_sq_frame = 0.0, w_sq_win = 0.0;
         Eigen::Vector3d a_sum_frame = Eigen::Vector3d::Zero();
+        Eigen::Vector3d w_sum_frame = Eigen::Vector3d::Zero();
         std::vector<Eigen::Vector3d> a_frame_samples;
         a_frame_samples.reserve(24);
         double anorm_min_adyn = 1e9, anorm_max_adyn = -1e9;
@@ -1323,6 +1345,7 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             }
             if (it->timestamp >= t0_frame) {
                 w_sq_frame += w2;
+                w_sum_frame += it->wm;
                 a_sum_frame += ac;
                 a_frame_samples.push_back(ac);
                 cnt_frame++;
@@ -1330,6 +1353,8 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         }
         if (cnt_frame > 0) {
             frame_omega_rps = std::sqrt(w_sq_frame / static_cast<double>(cnt_frame));
+            w_raw_mean_frame = w_sum_frame / static_cast<double>(cnt_frame);
+            has_w_raw_frame = true;
             const Eigen::Vector3d a_mean_frame = a_sum_frame / static_cast<double>(cnt_frame);
             a_mean_frame_saved = a_mean_frame;
             has_a_mean_frame = true;
@@ -1405,7 +1430,8 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         // or hit image borders, causing 15-second SLAM=0 starvation. Because stereo pairs have a known rigid 60mm baseline
         // on every frame, promote mature active stereo tracks (>=4 stereo clones, positive disparity) when SLAM < 22!
         const int cur_total_slam = (int)state->_features_SLAM.size() + valid_amount;
-        if (is_uvc_rig && params.use_stereo && amount_to_add > 0 && cur_total_slam < 22 && frame_omega_rps <= 0.95 && trackFEATS != nullptr) {
+        const double max_early_slam_omega = (cur_total_slam <= 4) ? 1.20 : 0.95;
+        if (is_uvc_rig && params.use_stereo && amount_to_add > 0 && cur_total_slam < 22 && frame_omega_rps <= max_early_slam_omega && trackFEATS != nullptr) {
             std::vector<Feature*> curr_active = trackFEATS->get_feature_database()->features_containing(timestamp, false);
             struct CandScore {
                 Feature* feat;
@@ -1833,10 +1859,29 @@ void VioManager::do_feature_propagate_update(double timestamp) {
     feats_slam_UPDATE = feats_slam_UPDATE_TEMP;
     rT5 = GET_TIMING;
 
+    // Save all currently-tracked delayed-init candidates (including 10-frame feats_maxtracks!) so a failed chi2
+    // caused by 1 old whip-turn rolling-shutter clone does NOT destroy the active KLT track; marginalization
+    // at end-of-frame will strip the oldest clone and let the clean 9-frame track promote on the next frame!
+    std::vector<Feature*> active_slam_init_cands = early_stereo_slam_cands;
+    if (is_uvc_rig) {
+        for (Feature* fd : feats_slam_DELAYED) {
+            if (fd == nullptr) continue;
+            bool has_curr = false;
+            for (const auto& kv_t : fd->timestamps) {
+                if (!kv_t.second.empty() && std::abs(kv_t.second.back() - timestamp) < 1e-5) {
+                    has_curr = true;
+                    break;
+                }
+            }
+            if (has_curr && std::find(active_slam_init_cands.begin(), active_slam_init_cands.end(), fd) == active_slam_init_cands.end()) {
+                active_slam_init_cands.push_back(fd);
+            }
+        }
+    }
+
     updaterSLAM->delayed_init(state, feats_slam_DELAYED);
-    for (Feature* fc : early_stereo_slam_cands) {
+    for (Feature* fc : active_slam_init_cands) {
         if (fc != nullptr && state->_features_SLAM.find(fc->featid) == state->_features_SLAM.end()) {
-            // Preserve active KLT multi-frame history if early stereo candidate did not initialize this frame
             fc->to_delete = false;
         }
     }
@@ -1922,9 +1967,16 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                 !stereo_3d_est.valid_step &&
                 ((eff_parallax_px < 1.15) || low_slam_rot_starved || (zupt_active && window_omega_rps > 0.45));
             const bool damp_rs_or_zero = rs_sparse_high_omega || zero_parallax_sparse;
-            // Unlimited translation speed/step response (eta = 1.0 on all real-parallax translating frames)
-            const double max_vis_step_m  = zupt_active ? 0.0004 : (visual_steady_hold ? 0.0008 : (inplace_turn_any ? 0.0028 : (damp_rs_or_zero ? 0.008 : 1e6)));
-            const double max_vis_vel_mps = zupt_active ? 0.002  : (visual_steady_hold ? 0.004  : (inplace_turn_any ? 0.020  : (damp_rs_or_zero ? 0.045 : 1e6)));
+            const bool post_blind_reacq_window =
+                apply_reacq_damping || (post_blind_reacq_frames > 0) || (num_active_slam_pre <= 2) || (consecutive_no_slam_frames >= 3);
+            // Smooth post-blind re-acquisition & physical single-frame EKF innovation bounds:
+            // IMU propagation ALREADY advances pre_update_pos by v*dt (~6..10cm at 1..1.5 m/s), so bounding single-frame
+            // visual innovation dp_vis_upd prevents 13..18cm post-blind covariance snaps (104927 F704, 122056 F728)
+            // without ever clipping true continuous 1:1 translation!
+            const double free_vis_step_m  = post_blind_reacq_window ? 0.026 : 0.048;
+            const double free_vis_vel_mps = post_blind_reacq_window ? 0.240 : 0.450;
+            const double max_vis_step_m  = zupt_active ? 0.0004 : (visual_steady_hold ? 0.0008 : (inplace_turn_any ? 0.0028 : (damp_rs_or_zero ? 0.008 : free_vis_step_m)));
+            const double max_vis_vel_mps = zupt_active ? 0.002  : (visual_steady_hold ? 0.004  : (inplace_turn_any ? 0.020  : (damp_rs_or_zero ? 0.045 : free_vis_vel_mps)));
             const double eta_pos = (dp_vis_upd.norm() > max_vis_step_m) ? (max_vis_step_m / dp_vis_upd.norm()) : 1.0;
             const double eta_vel = (dv_vis_upd.norm() > max_vis_vel_mps) ? (max_vis_vel_mps / dv_vis_upd.norm()) : 1.0;
             const double eta = std::min(eta_pos, eta_vel);
@@ -2096,20 +2148,25 @@ void VioManager::do_feature_propagate_update(double timestamp) {
     if(state->_options.do_calib_camera_timeoffset) {
         const bool dt_observable = !zupt_active &&
                                    !coldstart_stationary_active &&
-                                   (frame_omega_rps >= 0.20 && frame_omega_rps <= 1.85) &&
-                                   (real_accepted_slam >= 4 || accepted_visual >= 8);
+                                   (frame_omega_rps >= 0.32 && frame_omega_rps <= 1.85) &&
+                                   (real_accepted_slam >= 5 || accepted_visual >= 10);
         double cur_dt = state->_calib_dt_CAMtoIMU->value()(0);
         if(!std::isfinite(cur_dt) || (is_uvc_rig && !dt_observable)) {
             cur_dt = prev_calib_dt;
         }
-        const double max_step = is_uvc_rig ? 0.0016 : 0.0045;
+        const double max_step = is_uvc_rig ? 0.0014 : 0.0045;
         double clamped_dt = std::clamp(cur_dt, prev_calib_dt - max_step, prev_calib_dt + max_step);
         double dt_lo = params.calib_dt_min_sec;
         double dt_hi = params.calib_dt_max_sec;
         if (is_uvc_rig) {
-            const double lo_margin = (params.has_offline_camimu_dt && params.calib_camimu_dt < -0.003) ? 0.0050 : 0.0175;
-            dt_lo = std::max(dt_lo, params.calib_camimu_dt - lo_margin);
-            dt_hi = std::min(dt_hi, params.calib_camimu_dt + 0.0300);
+            if (params.has_offline_camimu_dt && params.calib_camimu_dt < -0.003) {
+                const double mid_ref = params.calib_camimu_dt + 0.50 * params.rolling_shutter_dt_sec;
+                dt_lo = std::max(dt_lo, mid_ref - 0.0070);
+                dt_hi = std::min(dt_hi, mid_ref + 0.0085);
+            } else {
+                dt_lo = std::max(dt_lo, params.calib_camimu_dt - 0.0165);
+                dt_hi = std::min(dt_hi, params.calib_camimu_dt + 0.0120);
+            }
         }
         clamped_dt = std::clamp(clamped_dt, dt_lo, dt_hi);
         if(std::abs(clamped_dt - state->_calib_dt_CAMtoIMU->value()(0)) > 1e-12) {
@@ -2246,6 +2303,23 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             : (has_bias_anchor_ ? 0.00100 : 0.00250);
         bool bias_clamped = false;
 
+        // Sub-pixel visually-locked turn-on gyro bias anchor adaptation:
+        // Absorbs day-to-day MEMS power-on temperature offset (up to +/-0.7 deg/s) ONLY when raw uncompensated optical flow <= 0.35 px!
+        if (has_bias_anchor_ && is_uvc_rig && has_w_raw_frame && (zupt_active || visual_steady_hold) && frame_astd_mps2 <= 0.24) {
+            int n_raw_flow_bg = 0;
+            const double med_raw_flow_bg = compute_pair_median_flow_px(
+                trackFEATS != nullptr ? trackFEATS->get_feature_database() : nullptr,
+                prev_state_timestamp, timestamp, n_raw_flow_bg
+            );
+            if (n_raw_flow_bg >= 16 && med_raw_flow_bg <= 0.35 &&
+                (w_raw_mean_frame - params.init_bg_prior).norm() <= 0.015) {
+                const Eigen::Vector3d bg_cand = 0.96 * bias_anchor_bg_ + 0.04 * w_raw_mean_frame;
+                for (int c = 0; c < 3; ++c) {
+                    bias_anchor_bg_(c) = std::clamp(bg_cand(c), params.init_bg_prior(c) - 0.012, params.init_bg_prior(c) + 0.012);
+                }
+            }
+        }
+
         for (int c = 0; c < 3; ++c) {
             if (is_uvc_rig) {
                 const double dbg = cur_bg(c) - pre_update_bg(c);
@@ -2261,10 +2335,10 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             }
             if (has_bias_anchor_) {
                 if (zupt_active || visual_steady_hold) {
-                    cur_bg(c) += 0.010 * (bias_anchor_bg_(c) - cur_bg(c));
+                    cur_bg(c) += 0.015 * (bias_anchor_bg_(c) - cur_bg(c));
                     bias_clamped = true;
                 }
-                const double bg_corridor = 0.00085; // +/- 0.049 deg/s around 58-window static calibration
+                const double bg_corridor = 0.00110; // +/- 0.063 deg/s around adaptive static gyro bias anchor
                 const double ba_corridor = 0.0480;  // +/- 4.9 mg multi-pose 3D scale-asymmetry corridor
                 if (cur_bg(c) > bias_anchor_bg_(c) + bg_corridor) { cur_bg(c) = bias_anchor_bg_(c) + bg_corridor; bias_clamped = true; }
                 if (cur_bg(c) < bias_anchor_bg_(c) - bg_corridor) { cur_bg(c) = bias_anchor_bg_(c) - bg_corridor; bias_clamped = true; }
@@ -2329,18 +2403,21 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             if (pending_anchor_dp_.norm() < 5e-4) pending_anchor_dp_.setZero();
             if (std::abs(pending_anchor_dyaw_) < 2e-4) pending_anchor_dyaw_ = 0.0;
         } else {
-            const bool high_drift_or_reacq =
+            const bool urgent_reloc =
+                settled_for_anchor ||
                 (pending_anchor_dp_.norm() >= 0.050) ||
                 (std::abs(pending_anchor_dyaw_) >= (3.0 * M_PI / 180.0)) ||
+                (post_blind_reacq_frames > 0);
+            const bool low_slam_moving =
                 (consecutive_no_slam_frames > 0) ||
-                (post_blind_reacq_frames > 0) ||
                 (stereo_anchor_bank_.frames_since_zero_slam() < 6);
-            const int query_stride = high_drift_or_reacq ? 1 : 3;
+            const int query_stride = urgent_reloc ? 1 : (low_slam_moving ? 2 : 3);
             StereoAnchorMatchResult reloc = stereo_anchor_bank_.try_relocalize(
                 state, timestamp,
                 latest_stereo_img0_, latest_stereo_img1_,
                 latest_stereo_cid0_, latest_stereo_cid1_,
-                frame_omega_rps, query_stride
+                frame_omega_rps, query_stride,
+                latest_stereo_already_clahe_
             );
 
             const bool strong_handheld_match =
@@ -2398,9 +2475,11 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             }
 
             if (pending_anchor_dp_.norm() > 4e-4 || std::abs(pending_anchor_dyaw_) > 1e-4) {
-                const double gain = settled_for_anchor ? ((recovery_count > 0) ? 0.42 : 0.38) : 0.34;
-                const double max_pos_step_m = std::clamp(0.32 * pending_anchor_dp_.norm(), 0.020, 0.115);
-                const double max_yaw_step_r = 1.60 * (M_PI / 180.0);
+                const double gain = settled_for_anchor ? ((recovery_count > 0) ? 0.34 : 0.24) : 0.16;
+                const double max_pos_step_m = settled_for_anchor
+                    ? std::clamp(0.20 * pending_anchor_dp_.norm(), 0.014, 0.036)
+                    : std::clamp(0.15 * pending_anchor_dp_.norm(), 0.008, 0.025);
+                const double max_yaw_step_r = (settled_for_anchor ? 1.35 : 0.85) * (M_PI / 180.0);
 
                 Eigen::Vector3d step_dp = gain * pending_anchor_dp_;
                 if (step_dp.norm() > max_pos_step_m) {
@@ -2432,7 +2511,8 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             state, timestamp, startup_time,
             latest_stereo_img0_, latest_stereo_img1_,
             latest_stereo_cid0_, latest_stereo_cid1_,
-            frame_omega_rps, num_post_slam, is_relaxing
+            frame_omega_rps, num_post_slam, is_relaxing,
+            latest_stereo_already_clahe_
         );
     }
 

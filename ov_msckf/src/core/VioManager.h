@@ -50,6 +50,24 @@ namespace ov_msckf {
 
             state->_imu->set_value(imustate.block(1,0,16,1));
             state->_imu->set_fej(imustate.block(1,0,16,1));
+
+            // Initialize physically realistic GT prior covariance on 15-DOF IMU state
+            // (prevents uninitialized 1e-3 default variance from letting early 5-frame MSCKF noise yank GT attitude by >2 deg!)
+            const int imu_id = state->_imu->id();
+            if (imu_id >= 0 && imu_id + 15 <= state->_Cov.rows()) {
+                const double sig_rot = 0.0030; // ~0.17 deg Vicon/GT attitude precision
+                const double sig_pos = 0.0020; // 2 mm GT position precision
+                const double sig_vel = 0.0150; // 1.5 cm/s GT finite-diff velocity precision
+                const double sig_bg  = 0.0020; // 0.11 deg/s initial gyro bias uncertainty
+                const double sig_ba  = 0.0250; // 2.5 mg initial accel bias uncertainty
+                state->_Cov.block<15, 15>(imu_id, imu_id).setZero();
+                state->_Cov.block<3, 3>(imu_id + 0, imu_id + 0)   = (sig_rot * sig_rot) * Eigen::Matrix3d::Identity();
+                state->_Cov.block<3, 3>(imu_id + 3, imu_id + 3)   = (sig_pos * sig_pos) * Eigen::Matrix3d::Identity();
+                state->_Cov.block<3, 3>(imu_id + 6, imu_id + 6)   = (sig_vel * sig_vel) * Eigen::Matrix3d::Identity();
+                state->_Cov.block<3, 3>(imu_id + 9, imu_id + 9)   = (sig_bg * sig_bg) * Eigen::Matrix3d::Identity();
+                state->_Cov.block<3, 3>(imu_id + 12, imu_id + 12) = (sig_ba * sig_ba) * Eigen::Matrix3d::Identity();
+            }
+
             state->_timestamp = imustate(0,0);
             startup_time = imustate(0,0);
             is_initialized_vio = true;
@@ -234,6 +252,7 @@ namespace ov_msckf {
         size_t latest_stereo_cid0_ = 0;
         size_t latest_stereo_cid1_ = 1;
         double latest_stereo_ts_ = -1.0;
+        bool latest_stereo_already_clahe_ = false;
         Eigen::Vector3d pending_anchor_dp_ = Eigen::Vector3d::Zero();
         double pending_anchor_dyaw_ = 0.0;
 

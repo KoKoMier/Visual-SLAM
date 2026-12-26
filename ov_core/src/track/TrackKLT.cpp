@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "TrackKLT.h"
+#include <opencv2/core/ocl.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
@@ -108,9 +109,14 @@ void TrackKLT::feed_monocular(double timestamp, cv::Mat &img, size_t cam_id) {
 
     // Adaptive CLAHE contrast normalization (caps noise amplification on flat indoor walls/desks)
     {
+        static std::once_flag ocl_disable_flag;
+        std::call_once(ocl_disable_flag, []() {
+            cv::ocl::setUseOpenCL(false);
+            if (cv::getNumThreads() > 4 || cv::getNumThreads() <= 0) cv::setNumThreads(4);
+        });
         cv::Mat img_clahe;
-        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.5, cv::Size(8, 8));
-        clahe->apply(img, img_clahe);
+        if (clahe_0_.empty()) clahe_0_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+        clahe_0_->apply(img, img_clahe);
         img = img_clahe;
     }
 
@@ -220,36 +226,27 @@ void TrackKLT::feed_stereo(double timestamp, cv::Mat &img_leftin, cv::Mat &img_r
     std::unique_lock<std::mutex> lck1(mtx_feeds.at(cam_id_left));
     std::unique_lock<std::mutex> lck2(mtx_feeds.at(cam_id_right));
 
-    cv::Mat img_left, img_right;
-{
-    __ZoneScopedN("cv::CLAHE");
-    std::thread t_lhe([&]() {
-        cv::Ptr<cv::CLAHE> clahe_l = cv::createCLAHE(2.5, cv::Size(8, 8));
-        clahe_l->apply(img_leftin, img_left);
+    static std::once_flag ocl_disable_stereo_flag;
+    std::call_once(ocl_disable_stereo_flag, []() {
+        cv::ocl::setUseOpenCL(false);
+        if (cv::getNumThreads() > 4 || cv::getNumThreads() <= 0) cv::setNumThreads(4);
     });
-    std::thread t_rhe([&]() {
-        cv::Ptr<cv::CLAHE> clahe_r = cv::createCLAHE(2.5, cv::Size(8, 8));
-        clahe_r->apply(img_rightin, img_right);
-    });
-    t_lhe.join();
-    t_rhe.join();
-}
 
-    // Extract image pyramids (boost seems to require us to put all the arguments even if there are defaults....)
+    cv::Mat img_left, img_right;
     std::vector<cv::Mat> imgpyr_left, imgpyr_right;
-{
-    __ZoneScopedN("cv::buildOpticalFlowPyramid");
-    std::thread t_lp([&]() {
+    {
+        __ZoneScopedN("cv::CLAHE+buildOpticalFlowPyramid");
+        if (clahe_0_.empty()) clahe_0_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+        if (clahe_1_.empty()) clahe_1_ = cv::createCLAHE(2.5, cv::Size(8, 8));
+        // Execute on calling thread's persistent OpenCV parallel_for_ pool (eliminates per-frame Win32 thread
+        // creation + nested libgomp OpenMP thread-team allocation overhead!)
+        clahe_0_->apply(img_leftin, img_left);
+        clahe_1_->apply(img_rightin, img_right);
         cv::buildOpticalFlowPyramid(img_left, imgpyr_left, win_size, pyr_levels, false,
                                     cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, true);
-    });
-    std::thread t_rp([&]() {
         cv::buildOpticalFlowPyramid(img_right, imgpyr_right, win_size, pyr_levels, false,
                                     cv::BORDER_REFLECT_101, cv::BORDER_CONSTANT, true);
-    });
-    t_lp.join();
-    t_rp.join();
-}
+    }
 
     rT2 =  boost::posix_time::microsec_clock::local_time();
 
@@ -285,22 +282,9 @@ void TrackKLT::feed_stereo(double timestamp, cv::Mat &img_leftin, cv::Mat &img_r
 
 {
     __ZoneScopedN("TrackKLT::perform_matching");
-    // Lets track temporally
-#ifdef ILLIXR_INTEGRATION
-    std::thread t_ll = std::thread(&TrackKLT::perform_matching, this, boost::cref(img_pyramid_last[cam_id_left]), boost::cref(imgpyr_left),
-                                       boost::ref(pts_last[cam_id_left]), boost::ref(pts_left_new), cam_id_left, cam_id_left, boost::ref(mask_ll));
-    std::thread t_rr = std::thread(&TrackKLT::perform_matching, this, boost::cref(img_pyramid_last[cam_id_right]), boost::cref(imgpyr_right),
-                                       boost::ref(pts_last[cam_id_right]), boost::ref(pts_right_new), cam_id_right, cam_id_right, boost::ref(mask_rr));
-#else /// ILLIXR_INTEGRATION
-    boost::thread t_ll = boost::thread(&TrackKLT::perform_matching, this, boost::cref(img_pyramid_last[cam_id_left]), boost::cref(imgpyr_left),
-                                       boost::ref(pts_last[cam_id_left]), boost::ref(pts_left_new), cam_id_left, cam_id_left, boost::ref(mask_ll));
-    boost::thread t_rr = boost::thread(&TrackKLT::perform_matching, this, boost::cref(img_pyramid_last[cam_id_right]), boost::cref(imgpyr_right),
-                                       boost::ref(pts_last[cam_id_right]), boost::ref(pts_right_new), cam_id_right, cam_id_right, boost::ref(mask_rr));
-#endif /// ILLIXR_INTEGRATION
-
-    // Wait till both threads finish
-    t_ll.join();
-    t_rr.join();
+    // Execute temporal KLT on persistent OpenCV parallel_for_ pool (LKTrackerInvoker parallelizes keypoints internally)
+    perform_matching(img_pyramid_last[cam_id_left], imgpyr_left, pts_last[cam_id_left], pts_left_new, cam_id_left, cam_id_left, mask_ll);
+    perform_matching(img_pyramid_last[cam_id_right], imgpyr_right, pts_last[cam_id_right], pts_right_new, cam_id_right, cam_id_right, mask_rr);
 }
 
     rT4 =  boost::posix_time::microsec_clock::local_time();

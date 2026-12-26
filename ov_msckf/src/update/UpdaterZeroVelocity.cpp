@@ -136,14 +136,14 @@ bool UpdaterZeroVelocity::try_update(
 
     // Apply tighter IMU thresholds on blank walls, and 90th-percentile spike tolerance when strong sub-pixel visual lock confirms stillness
     const double lim_w_mean = has_visual_flow ? _options.max_gyro_mean_rad_s : (_options.max_gyro_mean_rad_s * 0.78);
-    const double lim_w_std  = strong_visual_stillness ? (_options.max_gyro_std_rad_s * 1.45)
+    const double lim_w_std  = strong_visual_stillness ? (_options.max_gyro_std_rad_s * 1.85)
                              : (has_visual_flow ? _options.max_gyro_std_rad_s : (_options.max_gyro_std_rad_s * 0.72));
-    const double lim_a_std  = strong_visual_stillness ? (_options.max_accel_std_mps2 * 1.35)
+    const double lim_a_std  = strong_visual_stillness ? (_options.max_accel_std_mps2 * 1.45)
                              : (has_visual_flow ? _options.max_accel_std_mps2 : (_options.max_accel_std_mps2 * 0.70));
     const double lim_g_err  = has_visual_flow ? _options.max_gravity_err_mps2 : (_options.max_gravity_err_mps2 * 0.80);
 
     const bool gyro_peak_exceeded = strong_visual_stillness
-        ? (p90_w_corr > 2.2 * lim_w_mean || max_w_corr > 4.5 * lim_w_mean)
+        ? (p90_w_corr > 2.5 * lim_w_mean || max_w_corr > 4.8 * lim_w_mean)
         : (has_visual_flow
             ? (p90_w_corr > 2.0 * lim_w_mean || max_w_corr > 3.2 * lim_w_mean)
             : (max_w_corr > 2.0 * lim_w_mean));

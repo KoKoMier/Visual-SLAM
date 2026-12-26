@@ -13,6 +13,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-"build_win\ov_msckf\run_openvins_win.exe" --mode live --stereo --cam 1 --imu COM5 --baud 115200 %*
+"build_win\ov_msckf\run_openvins_win.exe" --mode live --stereo --cam 1 --imu COM6 --baud 115200 %*
 if errorlevel 1 pause
 popd

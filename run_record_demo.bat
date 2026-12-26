@@ -15,6 +15,6 @@ if errorlevel 1 (
 
 echo [OpenVINS-Record] Starting Stereo Camera + 200Hz WitMotion IMU Recorder...
 echo                   Press SPACE in window to Pause/Resume, or 'q' / ESC to Stop and Save.
-"build_win\ov_msckf\run_openvins_win.exe" --mode record --stereo --cam 1 --imu COM5 --baud 115200 %*
+"build_win\ov_msckf\run_openvins_win.exe" --mode record --stereo --cam 1 --imu COM6 --baud 115200 %*
 if errorlevel 1 pause
 popd

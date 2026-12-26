@@ -249,6 +249,27 @@ namespace ov_core {
         }
 
         /**
+         * @brief Retrieve the most recent processed image (e.g. CLAHE-normalized) for a camera id
+         */
+        bool get_last_image(size_t cam_id, cv::Mat &img_out) {
+            if (cam_id < mtx_feeds.size()) {
+                std::unique_lock<std::mutex> lck(mtx_feeds.at(cam_id));
+                auto it = img_last.find(cam_id);
+                if (it != img_last.end() && !it->second.empty()) {
+                    img_out = it->second;
+                    return true;
+                }
+                return false;
+            }
+            auto it = img_last.find(cam_id);
+            if (it != img_last.end() && !it->second.empty()) {
+                img_out = it->second;
+                return true;
+            }
+            return false;
+        }
+
+        /**
          * @brief Changes the ID of an actively tracked feature to another one
          * @param id_old Old id we want to change
          * @param id_new Id we want to change the old id to
@@ -305,19 +326,34 @@ namespace ov_core {
          * To equate this to Kalibr's models, this is what you would use for `pinhole-radtan`.
          */
         cv::Point2f undistort_point_brown(cv::Point2f pt_in, cv::Matx33d &camK, cv::Vec4d &camD) {
-            // Convert to opencv format
-            cv::Mat mat(1, 2, CV_32F);
-            mat.at<float>(0, 0) = pt_in.x;
-            mat.at<float>(0, 1) = pt_in.y;
-            mat = mat.reshape(2); // Nx1, 2-channel
-            // Undistort it!
-            cv::undistortPoints(mat, mat, camK, camD);
-            // Construct our return vector
-            cv::Point2f pt_out;
-            mat = mat.reshape(1); // Nx2, 1-channel
-            pt_out.x = mat.at<float>(0, 0);
-            pt_out.y = mat.at<float>(0, 1);
-            return pt_out;
+            const double fx = camK(0, 0);
+            const double fy = camK(1, 1);
+            const double cx = camK(0, 2);
+            const double cy = camK(1, 2);
+            const double k1 = camD(0);
+            const double k2 = camD(1);
+            const double p1 = camD(2);
+            const double p2 = camD(3);
+
+            const double x0 = (static_cast<double>(pt_in.x) - cx) / fx;
+            const double y0 = (static_cast<double>(pt_in.y) - cy) / fy;
+            double x = x0;
+            double y = y0;
+            for (int iter = 0; iter < 5; ++iter) {
+                const double r2 = x * x + y * y;
+                const double denom = 1.0 + (k2 * r2 + k1) * r2;
+                if (denom <= 1e-8) {
+                    x = x0;
+                    y = y0;
+                    break;
+                }
+                const double icdist = 1.0 / denom;
+                const double dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+                const double dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+                x = (x0 - dx) * icdist;
+                y = (y0 - dy) * icdist;
+            }
+            return cv::Point2f(static_cast<float>(x), static_cast<float>(y));
         }
 
         /**

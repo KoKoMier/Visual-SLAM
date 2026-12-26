@@ -18,6 +18,7 @@
 #include <Eigen/Dense>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
+#include <opencv2/core/ocl.hpp>
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #if defined(_MSC_VER) && defined(_M_X64)
@@ -89,8 +91,25 @@ public:
     };
 
     StereoAnchorBank() {
-        orb_ = cv::ORB::create(900, 1.2f, 6, 16, 0, 2, cv::ORB::FAST_SCORE, 31, 7);
-        clahe_ = cv::createCLAHE(2.2, cv::Size(8, 8));
+        // Disable OpenCV Transparent-API OpenCL and cap OpenCV's persistent parallel_for_ pool to 4 threads
+        // (prevents 24-thread synchronization overhead & nested libgomp thread-team creation on 640x480 frames).
+        cv::ocl::setUseOpenCL(false);
+        if (cv::getNumThreads() > 4 || cv::getNumThreads() <= 0) {
+            cv::setNumThreads(4);
+        }
+        orb0_ = cv::ORB::create(600, 1.2f, 5, 16, 0, 2, cv::ORB::FAST_SCORE, 31, 7);
+        clahe0_ = cv::createCLAHE(2.2, cv::Size(8, 8));
+
+        // Pre-warm full-resolution 640x480 ORB/CLAHE on the main thread's persistent OpenCV parallel_for_ pool
+        cv::Mat dummy(480, 640, CV_8UC1, cv::Scalar(120));
+        for (int r = 40; r < 440; r += 40) {
+            cv::rectangle(dummy, cv::Point(40, r), cv::Point(600, r + 18), cv::Scalar(210), -1);
+        }
+        cv::Mat dummy_cl;
+        clahe0_->apply(dummy, dummy_cl);
+        std::vector<cv::KeyPoint> dummy_kp;
+        cv::Mat dummy_desc;
+        orb0_->detectAndCompute(dummy_cl, cv::noArray(), dummy_kp, dummy_desc);
     }
 
     void reset() {
@@ -139,7 +158,8 @@ public:
         size_t cid0,
         size_t cid1,
         double frame_omega_rps,
-        int query_stride = 3
+        int query_stride = 3,
+        bool already_clahe = false
     ) {
         StereoAnchorMatchResult best_res;
         if (state == nullptr || state->_imu == nullptr || anchors_.empty()) return best_res;
@@ -173,7 +193,7 @@ public:
         }
         if (!any_eligible) return best_res;
 
-        const StereoFrameFeatures* qf_ptr = get_or_extract_stereo_features(timestamp, raw_img0, raw_img1, cal);
+        const StereoFrameFeatures* qf_ptr = get_or_extract_stereo_features(timestamp, raw_img0, raw_img1, cal, already_clahe);
         if (qf_ptr == nullptr || static_cast<int>(qf_ptr->kpts0.size()) < 22) {
             return best_res;
         }
@@ -261,10 +281,17 @@ public:
         const cv::Mat K_id = cv::Mat::eye(3, 3, CV_64F);
         const cv::Mat D_zero = cv::Mat::zeros(4, 1, CV_64F);
         const double ransac_norm_thresh = 3.2 / std::max(200.0, cal.fx_mean0);
+        int evaluated_pnp_cands = 0;
 
         for (const auto& cand : cands) {
-            // Exact mathematical branch-and-bound: remaining anchors cannot exceed best_score
+            // Exact mathematical branch-and-bound + Top-3 high-overlap candidate cap (eliminates >64ms co-visible PnP spikes)
             if (best_score > 0.0 && cand.max_possible_score <= best_score) {
+                break;
+            }
+            if (best_res.valid && best_res.num_stereo_inliers >= 12 && best_res.reproj_rmse_px <= 1.45) {
+                break;
+            }
+            if (++evaluated_pnp_cands > 3) {
                 break;
             }
             const auto& anchor = anchors_[cand.anchor_idx];
@@ -279,7 +306,7 @@ public:
             try {
                 pnp_ok = cv::solvePnPRansac(
                     obj_pts, img_norm_pts, K_id, D_zero, rvec, tvec,
-                    false, 200, static_cast<float>(ransac_norm_thresh), 0.99,
+                    false, 85, static_cast<float>(ransac_norm_thresh), 0.985,
                     pnp_inliers, cv::SOLVEPNP_EPNP
                 );
             } catch (...) {
@@ -509,7 +536,8 @@ public:
         size_t cid1,
         double frame_omega_rps,
         int num_slam_feats,
-        bool is_relaxing_gauge
+        bool is_relaxing_gauge,
+        bool already_clahe = false
     ) {
         if (state == nullptr || state->_imu == nullptr) return false;
         if (raw_img0.empty() || raw_img1.empty()) return false;
@@ -585,7 +613,7 @@ public:
             last_tier1_attempt_ts_ = timestamp;
         }
 
-        const StereoFrameFeatures* sf_ptr = get_or_extract_stereo_features(timestamp, raw_img0, raw_img1, cal);
+        const StereoFrameFeatures* sf_ptr = get_or_extract_stereo_features(timestamp, raw_img0, raw_img1, cal, already_clahe);
         if (sf_ptr == nullptr) return false;
         const StereoFrameFeatures& sf = *sf_ptr;
 
@@ -700,14 +728,15 @@ private:
         double timestamp,
         const cv::Mat& raw_img0,
         const cv::Mat& raw_img1,
-        const CalibData& cal
+        const CalibData& cal,
+        bool already_clahe = false
     ) {
         if (cached_feat_ts_ >= 0.0 && std::abs(timestamp - cached_feat_ts_) < 1e-5) {
             return cached_feat_valid_ ? &cached_qf_ : nullptr;
         }
         cached_feat_ts_ = timestamp;
         cached_qf_ = StereoFrameFeatures();
-        cached_feat_valid_ = extract_stereo_features(raw_img0, raw_img1, cal, cached_qf_);
+        cached_feat_valid_ = extract_stereo_features(raw_img0, raw_img1, cal, cached_qf_, already_clahe);
         return cached_feat_valid_ ? &cached_qf_ : nullptr;
     }
 
@@ -796,16 +825,25 @@ private:
         const cv::Mat& raw_img0,
         const cv::Mat& raw_img1,
         const CalibData& cal,
-        StereoFrameFeatures& out
+        StereoFrameFeatures& out,
+        bool already_clahe = false
     ) {
         cv::Mat img0, img1;
-        clahe_->apply(raw_img0, img0);
-        clahe_->apply(raw_img1, img1);
+        if (already_clahe) {
+            img0 = raw_img0;
+            img1 = raw_img1;
+        } else {
+            clahe0_->apply(raw_img0, img0);
+            clahe0_->apply(raw_img1, img1);
+        }
 
+        // Run directly on calling thread so OpenCV's persistent 4-worker parallel_for_ pool executes ORB
+        // without spawning ephemeral std::threads that trigger ~180ms nested libgomp thread-team allocations!
         std::vector<cv::KeyPoint> kpts1;
         cv::Mat desc1;
-        orb_->detectAndCompute(img0, cv::noArray(), out.kpts0, out.desc0);
-        orb_->detectAndCompute(img1, cv::noArray(), kpts1, desc1);
+        orb0_->detectAndCompute(img0, cv::noArray(), out.kpts0, out.desc0);
+        orb0_->detectAndCompute(img1, cv::noArray(), kpts1, desc1);
+
         if (out.kpts0.size() < 20 || kpts1.size() < 20 || out.desc0.empty() || desc1.empty() ||
             out.desc0.cols != 32 || desc1.cols != 32) {
             return false;
@@ -893,8 +931,8 @@ private:
         return true;
     }
 
-    cv::Ptr<cv::ORB> orb_;
-    cv::Ptr<cv::CLAHE> clahe_;
+    cv::Ptr<cv::ORB> orb0_;
+    cv::Ptr<cv::CLAHE> clahe0_;
     std::vector<AnchorKeyframe> anchors_;
     int next_anchor_id_ = 0;
     int pinned_count_ = 0;

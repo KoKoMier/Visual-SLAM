@@ -80,7 +80,8 @@ echo [ERROR] Dataset "%ARG1%" not found!
 echo Available datasets:
 echo   1. rec_20261220_104927_stereo_imu
 echo   2. rec_20261220_122056_stereo_imu
-echo   3. EuRoC_MH_01_easy [Official ETH Zurich EuRoC MAV dataset]
+echo   3. rec_20261226_163030_stereo_imu
+echo   4. EuRoC_MH_01_easy [Official ETH Zurich EuRoC MAV dataset]
 pause
 popd
 exit /b 1

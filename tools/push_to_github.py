@@ -9,6 +9,7 @@ Includes:
   - Full OpenVINS Windows/C++17 codebase, configs, tools, and .bat scripts
   - datasets/recorded/rec_20261220_104927_stereo_imu (+ latest_recording.txt)
   - datasets/recorded/rec_20261220_122056_stereo_imu
+  - datasets/recorded/rec_20261226_163030_stereo_imu
   - datasets/EuRoC_MH_01_easy
 
 Excludes:
@@ -261,7 +262,7 @@ def main() -> int:
             [
                 "commit",
                 "-m",
-                "feat(win-vio): update zero-rot-jump & anti-drift OpenVINS codebase, exclude outputs logs",
+                "perf(win-vio): optimize real-time latency, smooth post-blind/reloc steps, fix GT-init cov & COM6 scripts",
             ],
             check=True,
             capture=False,
@@ -279,6 +280,10 @@ def main() -> int:
         (
             "rec_20261220_122056_stereo_imu",
             ["datasets/recorded/rec_20261220_122056_stereo_imu"],
+        ),
+        (
+            "rec_20261226_163030_stereo_imu",
+            ["datasets/recorded/rec_20261226_163030_stereo_imu"],
         ),
         (
             "EuRoC_MH_01_easy",
