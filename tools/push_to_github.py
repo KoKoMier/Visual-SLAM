@@ -243,10 +243,16 @@ def main() -> int:
             print("[4/5] 检测到本地存在待推送提交，先完成续传...", flush=True)
             push_with_retry(repo_root, branch)
 
-    # Step 4B: Commit & push codebase (every top-level item outside datasets/outputs/build_win)
+    # Step 4B: Commit & push codebase (every top-level item outside datasets/outputs/build_win, including deleted entries)
     print("[4/5] 阶段 1：提交并推送核心源码、脚本配置与 .gitignore（不含日志）...", flush=True)
     excluded_roots = {".git", "datasets", "outputs", "build_win", "build", "Build", "cmake-build-debug"}
-    code_entries = sorted(p.name for p in repo_root.iterdir() if p.name not in excluded_roots)
+    entry_set = {p.name for p in repo_root.iterdir() if p.name not in excluded_roots}
+    del_res = run_git(repo_root, ["ls-files", "--deleted"], check=True)
+    for ln in del_res.stdout.splitlines():
+        top = ln.strip().replace("\\", "/").split("/", 1)[0]
+        if top and top not in excluded_roots:
+            entry_set.add(top)
+    code_entries = sorted(entry_set)
     if code_entries:
         stage_paths_batched(repo_root, code_entries)
     if run_git(repo_root, ["diff", "--cached", "--quiet"], check=False).returncode != 0:

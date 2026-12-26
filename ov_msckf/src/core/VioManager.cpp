@@ -174,6 +174,280 @@ double compute_rot_comp_parallax_px(
     return res_px[res_px.size() / 2];
 }
 
+struct Stereo3dMotionEstimate {
+    bool valid_step = false;
+    int num_pairs = 0;
+    int num_inliers = 0;
+    double equiv_parallax_px = 0.0;
+    double median_depth_m = 1.5;
+    double se_3d_m = 99.0;
+    Eigen::Vector3d dp_I_in_C0curr = Eigen::Vector3d::Zero();
+    Eigen::Vector3d dp_I_in_G = Eigen::Vector3d::Zero();
+};
+
+// Fixed-baseline stereo 3D frame-to-frame motion & axial parallax estimator:
+// Solves forward (+Z_C) and backward (-Z_C, "往后退") radial-contraction zero-parallax blindness where 2D pixel flow
+// near the optical axis is 6x smaller than lateral parallax, while accounting for exact IMU-Cam0 lever-arm kinematics.
+Stereo3dMotionEstimate compute_stereo_3d_motion_and_parallax(
+    const ov_msckf::State* st,
+    ov_core::FeatureDatabase* db,
+    const Eigen::Matrix3d& R_GtoI_prev,
+    const Eigen::Matrix3d& R_GtoI_curr,
+    double t_prev,
+    double t_curr,
+    double frame_omega_rps
+) {
+    Stereo3dMotionEstimate est;
+    if (st == nullptr || db == nullptr || t_prev <= 0.0 || t_curr <= t_prev) return est;
+    auto it_e0 = st->_calib_IMUtoCAM.find(0);
+    auto it_e1 = st->_calib_IMUtoCAM.find(1);
+    auto it_i0 = st->_cam_intrinsics.find(0);
+    if (it_e0 == st->_calib_IMUtoCAM.end() || it_e1 == st->_calib_IMUtoCAM.end() ||
+        it_e0->second == nullptr || it_e1->second == nullptr) {
+        return est;
+    }
+
+    const Eigen::Matrix3d R_ItoC0 = it_e0->second->Rot();
+    const Eigen::Vector3d p_IinC0 = it_e0->second->pos();
+    const Eigen::Matrix3d R_ItoC1 = it_e1->second->Rot();
+    const Eigen::Vector3d p_IinC1 = it_e1->second->pos();
+    const Eigen::Matrix3d R_0to1 = R_ItoC1 * R_ItoC0.transpose();
+    const Eigen::Vector3d t_0to1 = p_IinC1 - R_0to1 * p_IinC0;
+    const double baseline_m = t_0to1.norm();
+    if (baseline_m < 0.010) return est;
+
+    double fx0 = 626.0;
+    if (it_i0 != st->_cam_intrinsics.end() && it_i0->second != nullptr && it_i0->second->value().size() >= 2) {
+        fx0 = 0.5 * (it_i0->second->value()(0) + it_i0->second->value()(1));
+    }
+
+    Eigen::Matrix3d tx_0to1;
+    tx_0to1 << 0.0, -t_0to1.z(), t_0to1.y(),
+               t_0to1.z(), 0.0, -t_0to1.x(),
+              -t_0to1.y(), t_0to1.x(), 0.0;
+    const Eigen::Matrix3d E_0to1 = tx_0to1 * R_0to1;
+    const double max_epi_norm = 2.6 / std::max(200.0, fx0);
+
+    auto triangulate_pair = [&](const Eigen::VectorXf& uvn0, const Eigen::VectorXf& uvn1, Eigen::Vector3d& out_P_C0) -> bool {
+        const Eigen::Vector3d r0(static_cast<double>(uvn0(0)), static_cast<double>(uvn0(1)), 1.0);
+        const Eigen::Vector3d r1(static_cast<double>(uvn1(0)), static_cast<double>(uvn1(1)), 1.0);
+        const Eigen::Vector3d l1 = E_0to1 * r0;
+        const double l1_xy = std::max(1e-6, std::hypot(l1.x(), l1.y()));
+        if (std::abs(l1.dot(r1)) / l1_xy > max_epi_norm) return false;
+
+        const Eigen::Vector3d u = R_0to1 * r0;
+        const double a = u.dot(u);
+        const double b = u.dot(r1);
+        const double c = r1.dot(r1);
+        const double d = u.dot(t_0to1);
+        const double e = r1.dot(t_0to1);
+        const double denom = a * c - b * b;
+        if (denom <= 1e-7) return false;
+        const double lam0 = (b * e - c * d) / denom;
+        const double lam1 = (a * e - b * d) / denom;
+        if (lam0 < 0.18 || lam0 > 3.20 || lam1 < 0.18 || lam1 > 3.20) return false;
+        const Eigen::Vector3d p0_a = lam0 * r0;
+        const Eigen::Vector3d p0_b = R_0to1.transpose() * (lam1 * r1 - t_0to1);
+        if ((p0_a - p0_b).norm() > 0.045 * std::max(0.5, lam0)) return false;
+        out_P_C0 = 0.5 * (p0_a + p0_b);
+        return (out_P_C0.z() >= 0.18 && out_P_C0.z() <= 3.10);
+    };
+
+    const Eigen::Matrix3d R_Iprev_to_Icurr = R_GtoI_curr * R_GtoI_prev.transpose();
+    const Eigen::Matrix3d R_C0prev_to_C0curr = R_ItoC0 * R_Iprev_to_Icurr * R_ItoC0.transpose();
+
+    std::vector<ov_core::Feature*> curr_feats = db->features_containing(t_curr, false);
+    struct Sample3D {
+        Eigen::Vector3d dp_C0;
+        double z_bar;
+        double weight;
+    };
+    std::vector<Sample3D> samples;
+    samples.reserve(curr_feats.size());
+
+    auto find_ts_idx = [](const std::vector<double>& ts_vec, double t_target) -> int {
+        for (int k = static_cast<int>(ts_vec.size()) - 1; k >= 0; --k) {
+            if (std::abs(ts_vec[k] - t_target) < 1e-5) return k;
+            if (ts_vec[k] < t_target - 1e-4) break;
+        }
+        return -1;
+    };
+
+    for (ov_core::Feature* feat : curr_feats) {
+        if (feat == nullptr) continue;
+        auto it_t0 = feat->timestamps.find(0);
+        auto it_t1 = feat->timestamps.find(1);
+        auto it_n0 = feat->uvs_norm.find(0);
+        auto it_n1 = feat->uvs_norm.find(1);
+        if (it_t0 == feat->timestamps.end() || it_t1 == feat->timestamps.end() ||
+            it_n0 == feat->uvs_norm.end() || it_n1 == feat->uvs_norm.end()) {
+            continue;
+        }
+        if (it_t0->second.size() != it_n0->second.size() || it_t1->second.size() != it_n1->second.size()) continue;
+
+        const int i0_c = find_ts_idx(it_t0->second, t_curr);
+        const int i0_p = find_ts_idx(it_t0->second, t_prev);
+        const int i1_c = find_ts_idx(it_t1->second, t_curr);
+        const int i1_p = find_ts_idx(it_t1->second, t_prev);
+        if (i0_c < 0 || i0_p < 0 || i1_c < 0 || i1_p < 0) continue;
+
+        Eigen::Vector3d P_prev, P_curr;
+        if (!triangulate_pair(it_n0->second[i0_p], it_n1->second[i1_p], P_prev)) continue;
+        if (!triangulate_pair(it_n0->second[i0_c], it_n1->second[i1_c], P_curr)) continue;
+
+        // Exact lever-arm-compensated IMU displacement expressed in current Cam0 frame:
+        // dp_I_in_C0curr = R_C0prev_to_C0curr * (P_prev - p_IinC0) - (P_curr - p_IinC0)
+        const Eigen::Vector3d dp_C0 = R_C0prev_to_C0curr * (P_prev - p_IinC0) - (P_curr - p_IinC0);
+        if (!dp_C0.allFinite() || dp_C0.norm() > 0.65) continue;
+        const double z_bar = 0.5 * (P_prev.z() + P_curr.z());
+        const double w = 1.0 / std::max(0.16, z_bar * z_bar);
+        samples.push_back(Sample3D{dp_C0, z_bar, w});
+    }
+
+    est.num_pairs = static_cast<int>(samples.size());
+    if (est.num_pairs < 10 || frame_omega_rps > 1.35) return est;
+
+    auto weighted_median_axis = [&](int axis, const std::vector<int>& idx_list) -> double {
+        std::vector<std::pair<double, double>> vw;
+        vw.reserve(idx_list.size());
+        double w_tot = 0.0;
+        for (int idx : idx_list) {
+            vw.emplace_back(samples[idx].dp_C0(axis), samples[idx].weight);
+            w_tot += samples[idx].weight;
+        }
+        std::sort(vw.begin(), vw.end(), [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+        double acc = 0.0;
+        for (const auto& kv : vw) {
+            acc += kv.second;
+            if (acc >= 0.5 * w_tot) return kv.first;
+        }
+        return vw.back().first;
+    };
+
+    std::vector<int> all_idx(samples.size());
+    for (size_t i = 0; i < samples.size(); ++i) all_idx[i] = static_cast<int>(i);
+
+    Eigen::Vector3d med0(
+        weighted_median_axis(0, all_idx),
+        weighted_median_axis(1, all_idx),
+        weighted_median_axis(2, all_idx)
+    );
+
+    std::vector<double> abs_dz;
+    abs_dz.reserve(samples.size());
+    std::vector<double> depths;
+    depths.reserve(samples.size());
+    for (const auto& s : samples) {
+        abs_dz.push_back(std::abs(s.dp_C0.z() - med0.z()));
+        depths.push_back(s.z_bar);
+    }
+    std::sort(abs_dz.begin(), abs_dz.end());
+    std::sort(depths.begin(), depths.end());
+    est.median_depth_m = depths[depths.size() / 2];
+    const double mad_z = std::max(0.0025, abs_dz[abs_dz.size() / 2]);
+    const double step_mag0 = med0.norm();
+    const double inl_gate_z = std::max(0.014, std::max(2.8 * 1.4826 * mad_z, 0.28 * step_mag0));
+    const double inl_gate_xy = std::max(0.016, 0.28 * step_mag0);
+
+    std::vector<int> inl_idx;
+    inl_idx.reserve(samples.size());
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const Eigen::Vector3d diff = samples[i].dp_C0 - med0;
+        if (std::hypot(diff.x(), diff.y()) <= inl_gate_xy && std::abs(diff.z()) <= inl_gate_z) {
+            inl_idx.push_back(static_cast<int>(i));
+        }
+    }
+    est.num_inliers = static_cast<int>(inl_idx.size());
+    if (est.num_inliers < 10) return est;
+
+    const Eigen::Vector3d dp_med(
+        weighted_median_axis(0, inl_idx),
+        weighted_median_axis(1, inl_idx),
+        weighted_median_axis(2, inl_idx)
+    );
+    double var_sum = 0.0, w_sum = 0.0;
+    for (int idx : inl_idx) {
+        var_sum += samples[idx].weight * (samples[idx].dp_C0 - dp_med).squaredNorm();
+        w_sum += samples[idx].weight;
+    }
+    const double rms_spread = (w_sum > 1e-9) ? std::sqrt(var_sum / w_sum) : 99.0;
+    est.se_3d_m = rms_spread / std::sqrt(static_cast<double>(est.num_inliers));
+
+    // Soft-threshold deadzone shrinkage: eliminates pitched-down +Z/+Y noise bias during wrist turns while giving 1:1 backward/forward tracking!
+    const double axial_floor_m = std::max(0.0068, 2.5 * est.se_3d_m + 0.015 * frame_omega_rps);
+    const double lat_floor_m   = std::max(0.0028, 1.9 * est.se_3d_m + 0.006 * frame_omega_rps);
+
+    Eigen::Vector3d dp_clean = Eigen::Vector3d::Zero();
+    if (std::abs(dp_med.x()) > lat_floor_m) {
+        dp_clean.x() = (dp_med.x() > 0.0 ? 1.0 : -1.0) * (std::abs(dp_med.x()) - 0.30 * lat_floor_m);
+    }
+    if (std::abs(dp_med.y()) > lat_floor_m) {
+        dp_clean.y() = (dp_med.y() > 0.0 ? 1.0 : -1.0) * (std::abs(dp_med.y()) - 0.30 * lat_floor_m);
+    }
+    if (std::abs(dp_med.z()) > axial_floor_m) {
+        dp_clean.z() = (dp_med.z() > 0.0 ? 1.0 : -1.0) * (std::abs(dp_med.z()) - 0.48 * axial_floor_m);
+    }
+
+    if (dp_clean.norm() > 0.0 && est.se_3d_m <= std::max(0.0052, 0.08 * dp_clean.norm())) {
+        est.dp_I_in_C0curr = dp_clean;
+        est.dp_I_in_G = R_GtoI_curr.transpose() * R_ItoC0.transpose() * dp_clean;
+        est.equiv_parallax_px = fx0 * (dp_clean.norm() / std::max(0.45, est.median_depth_m));
+        est.valid_step = (est.num_inliers >= 12) &&
+                         (frame_omega_rps <= 1.35) &&
+                         (dp_clean.norm() >= 0.0040) &&
+                         (dp_clean.norm() <= 0.600);
+    }
+    return est;
+}
+
+// Symmetric PSD-preserving congruence damping on IMU velocity (and optional position) covariance blocks:
+// Prevents open-loop state->_Cov explosion and spurious Cov(theta, pos/vel) cross-terms during clamped holds/blind turns,
+// eliminating the 11-deg Roll/Pitch yank upon SLAM re-acquisition!
+void damp_clamped_imu_pos_vel_cov(
+    ov_msckf::State* st,
+    Eigen::MatrixXd& cov_mat,
+    double vel_scale,
+    double max_vel_std_mps,
+    double max_pos_std_m = -1.0
+) {
+    if (st == nullptr || st->_imu == nullptr) return;
+    const int id_imu = st->_imu->id();
+    const int n_cov = cov_mat.rows();
+    if (id_imu < 0 || id_imu + 9 > n_cov) return;
+
+    const int id_p = id_imu + 3;
+    const int id_v = id_imu + 6;
+    for (int k = 0; k < 3; ++k) {
+        double sv = std::clamp(vel_scale, 0.15, 1.0);
+        const double cur_v_var = cov_mat(id_v + k, id_v + k);
+        if (cur_v_var > 1e-12 && max_vel_std_mps > 0.0) {
+            const double cur_v_std = std::sqrt(cur_v_var);
+            if (cur_v_std * sv > max_vel_std_mps) {
+                sv = std::clamp(max_vel_std_mps / cur_v_std, 0.05, sv);
+            }
+        }
+        if (sv < 0.999) {
+            cov_mat.row(id_v + k) *= sv;
+            cov_mat.col(id_v + k) *= sv;
+            if (cov_mat(id_v + k, id_v + k) < 2.5e-5) {
+                cov_mat(id_v + k, id_v + k) = 2.5e-5;
+            }
+        }
+
+        if (max_pos_std_m > 0.0) {
+            const double cur_p_var = cov_mat(id_p + k, id_p + k);
+            if (cur_p_var > max_pos_std_m * max_pos_std_m) {
+                const double sp = std::clamp(max_pos_std_m / std::sqrt(cur_p_var), 0.10, 1.0);
+                cov_mat.row(id_p + k) *= sp;
+                cov_mat.col(id_p + k) *= sp;
+                if (cov_mat(id_p + k, id_p + k) < 1.0e-5) {
+                    cov_mat(id_p + k, id_p + k) = 1.0e-5;
+                }
+            }
+        }
+    }
+}
+
 void apply_gauge_pos_shift_on_state(ov_msckf::State* st, const Eigen::Vector3d& gauge_shift, bool zero_vel = false) {
     if (st == nullptr || st->_imu == nullptr || !gauge_shift.allFinite()) return;
     Eigen::Matrix<double, 16, 1> iv = st->_imu->value();
@@ -334,9 +608,9 @@ VioManager::VioManager(VioManagerOptions& params_) {
     // warm-start state->_calib_dt_CAMtoIMU directly at physical mid-exposure + USB grab delay (+8.1 ms) so the
     // very first fast whip turn after stationary startup (e.g. 122056 F125) has accurate gyro-seeded KLT & dt!
     double init_camimu_dt = params.calib_camimu_dt;
-    if (params.enable_rot_jump_guard && params.rolling_shutter_dt_sec >= 0.015 && params.calib_camimu_dt < 0.0) {
+    if (params.has_offline_camimu_dt && params.enable_rot_jump_guard && params.rolling_shutter_dt_sec >= 0.015 && params.calib_camimu_dt < 0.0) {
         init_camimu_dt = std::clamp(
-            params.calib_camimu_dt + 0.65 * params.rolling_shutter_dt_sec,
+            params.calib_camimu_dt + 0.50 * params.rolling_shutter_dt_sec,
             params.calib_dt_min_sec,
             params.calib_dt_max_sec
         );
@@ -543,6 +817,7 @@ void VioManager::feed_measurement_simulation(double timestamp, const std::vector
         trackFEATS = new TrackSIM(state->_options.max_aruco_features);
         trackFEATS->set_calibration(params.camera_intrinsics, params.camera_fisheye);
         trackSIM = (TrackSIM*)trackFEATS;
+        trackSIM->set_width_height(params.camera_wh);
     }
 
     if(trackARUCO != nullptr) {
@@ -1111,16 +1386,73 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         if ((int)kv_s.second->_featid <= state->_options.max_aruco_features) curr_aruco_tags++;
     }
 
-    const bool rs_whip_window = is_uvc_rig && (eff_omega_rps > 1.45);
+    const bool rs_whip_window = is_uvc_rig && (frame_omega_rps > 1.35 || eff_omega_rps > 1.65);
     const bool allow_new_slam = !rs_whip_window &&
                                 ((params.max_slam_init_gyro_rad_s <= 0.0) ||
                                  (frame_omega_rps <= params.max_slam_init_gyro_rad_s));
+    std::vector<Feature*> early_stereo_slam_cands;
     if(allow_new_slam && state->_options.max_slam_features > 0 && timestamp-startup_time >= params.dt_slam_delay && (int)state->_features_SLAM.size() < state->_options.max_slam_features+curr_aruco_tags) {
         int amount_to_add = (state->_options.max_slam_features+curr_aruco_tags)-(int)state->_features_SLAM.size();
         int valid_amount = (amount_to_add > (int)feats_maxtracks.size())? (int)feats_maxtracks.size() : amount_to_add;
         if(valid_amount > 0) {
             feats_slam.insert(feats_slam.end(), feats_maxtracks.end()-valid_amount, feats_maxtracks.end());
             feats_maxtracks.erase(feats_maxtracks.end()-valid_amount, feats_maxtracks.end());
+            amount_to_add -= valid_amount;
+        }
+
+        // Fixed-Baseline Early Stereo SLAM Promotion:
+        // During backward ("往后退", -Z_C) radial contraction or post-turn recovery, tracks rarely survive 10 full frames
+        // or hit image borders, causing 15-second SLAM=0 starvation. Because stereo pairs have a known rigid 60mm baseline
+        // on every frame, promote mature active stereo tracks (>=4 stereo clones, positive disparity) when SLAM < 22!
+        const int cur_total_slam = (int)state->_features_SLAM.size() + valid_amount;
+        if (is_uvc_rig && params.use_stereo && amount_to_add > 0 && cur_total_slam < 22 && frame_omega_rps <= 0.95 && trackFEATS != nullptr) {
+            std::vector<Feature*> curr_active = trackFEATS->get_feature_database()->features_containing(timestamp, false);
+            struct CandScore {
+                Feature* feat;
+                int score;
+            };
+            std::vector<CandScore> cands;
+            for (Feature* f : curr_active) {
+                if (f == nullptr || f->to_delete) continue;
+                if ((int)f->featid <= state->_options.max_aruco_features) continue;
+                if (state->_features_SLAM.find(f->featid) != state->_features_SLAM.end()) continue;
+                if (std::find(feats_slam.begin(), feats_slam.end(), f) != feats_slam.end()) continue;
+                if (std::find(feats_lost.begin(), feats_lost.end(), f) != feats_lost.end()) continue;
+                if (std::find(feats_marg.begin(), feats_marg.end(), f) != feats_marg.end()) continue;
+                if (std::find(feats_maxtracks.begin(), feats_maxtracks.end(), f) != feats_maxtracks.end()) continue;
+
+                auto it0 = f->timestamps.find(0);
+                auto it1 = f->timestamps.find(1);
+                auto itn0 = f->uvs_norm.find(0);
+                auto itn1 = f->uvs_norm.find(1);
+                if (it0 == f->timestamps.end() || it1 == f->timestamps.end() ||
+                    itn0 == f->uvs_norm.end() || itn1 == f->uvs_norm.end()) continue;
+                if (it0->second.empty() || it1->second.empty()) continue;
+
+                int c0_clones = 0, c1_clones = 0;
+                for (double ts0 : it0->second) {
+                    if (state->_clones_IMU.find(ts0) != state->_clones_IMU.end()) c0_clones++;
+                }
+                for (double ts1 : it1->second) {
+                    if (state->_clones_IMU.find(ts1) != state->_clones_IMU.end()) c1_clones++;
+                }
+                const int min_c0_req = (cur_total_slam <= 2) ? 3 : 4;
+                if (c0_clones < min_c0_req || c1_clones < 3) continue;
+
+                // Verify clean positive stereo disparity on latest observation (~0.20m .. 5.0m)
+                const double disp_norm = static_cast<double>(itn0->second.back()(0) - itn1->second.back()(0));
+                if (disp_norm < 0.011 || disp_norm > 0.35) continue;
+
+                cands.push_back(CandScore{f, c0_clones * 2 + c1_clones});
+            }
+            std::sort(cands.begin(), cands.end(), [](const CandScore& a, const CandScore& b) {
+                return a.score > b.score;
+            });
+            const int max_early = std::min({amount_to_add, 22 - cur_total_slam, 8, static_cast<int>(cands.size())});
+            for (int k = 0; k < max_early; ++k) {
+                feats_slam.push_back(cands[k].feat);
+                early_stereo_slam_cands.push_back(cands[k].feat);
+            }
         }
     }
 
@@ -1170,13 +1502,18 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         stereo_anchor_bank_.notify_tracking_health(num_active_slam_pre, timestamp - startup_time, params.dt_slam_delay);
     }
 
-    // Short-track rolling-shutter MSCKF gating starting at 34 deg/s (0.60 rad/s)
-    if (params.enable_rot_jump_guard && eff_omega_rps > 0.60) {
-        const int min_rot_clones = (eff_omega_rps > 1.85) ? 7 : ((eff_omega_rps > 1.15) ? 6 : 5);
+    // Short-track rolling-shutter MSCKF gating on instantaneous active rotation (no 0.65s post-turn lag!)
+    if (params.enable_rot_jump_guard && frame_omega_rps > 0.72) {
+        const int base_rot_clones = (frame_omega_rps > 1.85) ? 7 : ((frame_omega_rps > 1.15) ? 6 : 5);
         auto it_rm = featsup_MSCKF.begin();
         while (it_rm != featsup_MSCKF.end()) {
             std::vector<double> uniq_clones;
+            bool has_stereo_obs = false;
             if (*it_rm != nullptr) {
+                has_stereo_obs = ((*it_rm)->timestamps.find(0) != (*it_rm)->timestamps.end() &&
+                                  (*it_rm)->timestamps.find(1) != (*it_rm)->timestamps.end() &&
+                                  (*it_rm)->timestamps[0].size() >= 2 &&
+                                  (*it_rm)->timestamps[1].size() >= 2);
                 for (const auto& kv : (*it_rm)->timestamps) {
                     for (double ts : kv.second) {
                         if (state->_clones_IMU.find(ts) != state->_clones_IMU.end()) {
@@ -1187,7 +1524,8 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                     }
                 }
             }
-            if (static_cast<int>(uniq_clones.size()) < min_rot_clones) {
+            const int req_clones = has_stereo_obs ? std::max(4, base_rot_clones - 1) : base_rot_clones;
+            if (static_cast<int>(uniq_clones.size()) < req_clones) {
                 if (*it_rm != nullptr) (*it_rm)->to_delete = true;
                 it_rm = featsup_MSCKF.erase(it_rm);
             } else {
@@ -1224,15 +1562,29 @@ void VioManager::do_feature_propagate_update(double timestamp) {
               n_parallax_tracks, p75_parallax_px)
         : 99.0;
 
-    // 1) Rotation-Compensated Zero-Parallax Visual Steady-Hold (no 0.65s window_omega lag!):
-    //    Locks onto handheld stillness on the VERY FIRST settled frame after any turn (F279-F294 & F800-F845),
-    //    tolerating 1-14 deg/s natural hand micro-tremor (0.6-0.75 px RS+KLT jitter) while real translation >4 cm/s gives >1.5 px!
+    const Stereo3dMotionEstimate stereo_3d_est = (is_uvc_rig && params.use_stereo && !zupt_active)
+        ? compute_stereo_3d_motion_and_parallax(
+              state,
+              trackFEATS != nullptr ? trackFEATS->get_feature_database() : nullptr,
+              prev_frame_rot,
+              state->_imu->Rot(),
+              prev_state_timestamp,
+              timestamp,
+              frame_omega_rps)
+        : Stereo3dMotionEstimate{};
+
+    const double eff_parallax_px = std::max(med_parallax_px, stereo_3d_est.equiv_parallax_px);
+    const double eff_p75_parallax_px = std::max(p75_parallax_px, 1.30 * stereo_3d_est.equiv_parallax_px);
+
+    // 1) Rotation-Compensated Zero-Parallax Visual Steady-Hold (now 3D-stereo axial-motion aware!):
+    //    Locks onto handheld stillness immediately while never freezing forward (+Z_C) or backward (-Z_C) walking!
     const bool visual_steady_hold =
         is_uvc_rig &&
         !zupt_active &&
+        !stereo_3d_est.valid_step &&
         (n_parallax_tracks >= 10) &&
-        (med_parallax_px <= 0.78) &&
-        (p75_parallax_px <= 1.25) &&
+        (eff_parallax_px <= 0.78) &&
+        (eff_p75_parallax_px <= 1.25) &&
         (frame_omega_rps <= 0.25) &&
         (frame_alin_mps2 <= 0.46) &&
         (frame_astd_mps2 <= 0.35);
@@ -1264,58 +1616,22 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                 it_ch->second->set_fej(cf_h);
             }
         }
-    }
-
-    // 2) True Quasi-Static 2-DOF Roll/Pitch Gravity Alignment Guard:
-    //    Runs ONLY when angular rate <= 9.2 deg/s (0.16 rad/s) so centripetal wrist acceleration never injects fake tilt!
-    //    Trims accumulated multi-turn Roll/Pitch drift (<1 deg of true gravity) whenever the user pauses.
-    if (is_uvc_rig && has_a_mean_frame &&
-        (zupt_active || visual_steady_hold || (num_active_slam_pre <= 3 && window_omega_rps <= 0.25)) &&
-        (frame_omega_rps <= 0.16) &&
-        (frame_alin_mps2 <= 0.26) &&
-        (frame_astd_mps2 <= 0.20) &&
-        (window_adyn_span_mps2 <= 0.50)) {
-        const double g_gain = (num_active_slam_pre <= 2) ? 0.22 : 0.14;
-        const double g_max_deg = (num_active_slam_pre <= 2) ? 0.45 : 0.28;
-        Eigen::Matrix3d R_tilt_applied = Eigen::Matrix3d::Identity();
-        if (apply_gravity_tilt_trim_on_state(state, a_mean_frame_saved, 0.75, g_gain, g_max_deg, R_tilt_applied)) {
-            {
-            auto rot_cov_3 = [&](int idx) {
-                if (idx >= 0 && idx + 3 <= state->_Cov.rows()) {
-                    state->_Cov.middleRows(idx, 3) = R_tilt_applied * state->_Cov.middleRows(idx, 3);
-                    state->_Cov.middleCols(idx, 3) = state->_Cov.middleCols(idx, 3) * R_tilt_applied.transpose();
-                }
-            };
-            const int imu_id_rc = state->_imu->id();
-            rot_cov_3(imu_id_rc + 3);
-            rot_cov_3(imu_id_rc + 6);
-            for (const auto& kv_c : state->_clones_IMU) {
-                if (kv_c.second != nullptr) rot_cov_3(kv_c.second->id() + 3);
-            }
-            for (const auto& kv_f : state->_features_SLAM) {
-                Landmark* lm = kv_f.second;
-                if (lm != nullptr && lm->_feat_representation == LandmarkRepresentation::Representation::GLOBAL_3D) {
-                    rot_cov_3(lm->id());
-                }
-            }
-        }
-        }
+        damp_clamped_imu_pos_vel_cov(state, state->_Cov, 0.45, 0.030, 0.080);
     }
 
     // 3) Seamless Slow-to-Fast In-Place Rotation & Post-Turn Deceleration Pre-Update Guard (0..400 deg/s):
-    //    Closes the 6..27.5 deg/s post-turn deceleration blind spot using rotation-compensated zero-parallax check!
     bool low_slam_rot_starved = false;
     bool pure_inplace_rotation = false;
     bool parallax_inplace_turn = false;
     if (params.enable_rot_jump_guard && !zupt_active && !visual_steady_hold &&
         (state->_options.max_slam_features > 0) &&
         (rot_guard.ever_had_slam || (timestamp - startup_time > params.dt_slam_delay + 0.30))) {
-        if (num_active_slam_pre <= 3 && eff_omega_rps > 0.35) {
+        if (num_active_slam_pre <= 3 && eff_omega_rps > 0.35 && !stereo_3d_est.valid_step) {
             rot_guard.had_rot_starvation = true;
-            rot_guard.ramp_frames = 6;
-            rot_guard.reacq_ramp_frames = 5;
+            rot_guard.ramp_frames = 5;
+            rot_guard.reacq_ramp_frames = 4;
         }
-        if (rot_guard.ever_had_slam) {
+        if (rot_guard.ever_had_slam && !stereo_3d_est.valid_step) {
             if (num_active_slam_pre <= 3) {
                 rot_guard.low_slam_streak++;
             } else if (num_active_slam_pre >= 6) {
@@ -1323,25 +1639,25 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             }
             if (num_active_slam_pre <= 2 || rot_guard.low_slam_streak >= 2) {
                 rot_guard.had_rot_starvation = true;
-                rot_guard.reacq_ramp_frames = std::max(rot_guard.reacq_ramp_frames, 5);
-                rot_guard.ramp_frames = std::max(rot_guard.ramp_frames, 5);
+                rot_guard.reacq_ramp_frames = std::max(rot_guard.reacq_ramp_frames, 4);
+                rot_guard.ramp_frames = std::max(rot_guard.ramp_frames, 4);
             }
         }
 
         const bool confirmed_translating_parallax =
-            (n_parallax_tracks >= 10) && (med_parallax_px >= 1.55) && (frame_omega_rps < 1.25);
+            stereo_3d_est.valid_step ||
+            ((n_parallax_tracks >= 10) && (eff_parallax_px >= 1.38) && (frame_omega_rps < 2.50));
 
-        // No `!not_total_darkness` loophole: if SLAM <= 3 and NOT confirmed translating by parallax, damp open-loop IMU!
         low_slam_rot_starved = (num_active_slam_pre <= 3) &&
                                !confirmed_translating_parallax &&
                                (eff_omega_rps > 0.25 || rot_guard.had_rot_starvation || active_db_tracks < 8);
 
         const double rs_inplace_par_thresh_px = 1.15 + 1.35 * frame_omega_rps;
         const bool clearly_translating_turn =
-            (n_parallax_tracks >= 12) &&
-            (frame_omega_rps < 1.65) &&
-            (med_parallax_px > rs_inplace_par_thresh_px) &&
-            (num_active_slam_pre >= 6);
+            (n_parallax_tracks >= 10) &&
+            (frame_omega_rps < 2.50) &&
+            (eff_parallax_px > rs_inplace_par_thresh_px) &&
+            (num_active_slam_pre >= 5 || stereo_3d_est.valid_step);
 
         pure_inplace_rotation = is_uvc_rig &&
                                 !clearly_translating_turn &&
@@ -1352,10 +1668,11 @@ void VioManager::do_feature_propagate_update(double timestamp) {
 
         parallax_inplace_turn = is_uvc_rig &&
                                 !pure_inplace_rotation &&
+                                !stereo_3d_est.valid_step &&
                                 (n_parallax_tracks >= 8) &&
-                                (med_parallax_px <= 1.05) &&
-                                (p75_parallax_px <= 1.65) &&
-                                (frame_omega_rps > 0.10 || window_omega_rps > 0.28) &&
+                                (eff_parallax_px <= 0.96) &&
+                                (eff_p75_parallax_px <= 1.52) &&
+                                (frame_omega_rps > 0.24 || (frame_omega_rps > 0.14 && window_omega_rps > 0.36)) &&
                                 (frame_alin_mps2 < 0.75);
 
         const bool extreme_rs_whip = is_uvc_rig && (frame_omega_rps > 1.75) && (num_active_slam_pre <= 10);
@@ -1368,7 +1685,6 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                 const double v_cap = std::clamp(0.035 * frame_omega_rps, 0.005, 0.045);
                 if (v_new.norm() > v_cap) v_new *= (v_cap / v_new.norm());
             } else if (pure_inplace_rotation) {
-                // Pure-1g in-place rotation: suppress rolling-shutter lateral drift while keeping 100% 3D attitude tracking
                 v_new = prev_frame_vel * std::exp(-dt_frame_sec / 0.065);
                 const double v_lever_cap = std::clamp(0.035 * frame_omega_rps, 0.008, 0.055);
                 if (v_new.norm() > v_lever_cap) v_new *= (v_lever_cap / v_new.norm());
@@ -1403,6 +1719,7 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                     it_cl->second->set_fej(cl_f);
                 }
             }
+            damp_clamped_imu_pos_vel_cov(state, state->_Cov, 0.65, 0.110, 0.140);
         }
     }
 
@@ -1423,6 +1740,8 @@ void VioManager::do_feature_propagate_update(double timestamp) {
     const bool apply_rot_ramp = params.enable_rot_jump_guard && (rot_guard.had_rot_starvation || rot_guard.ramp_frames > 0);
     const bool apply_coldstart_lock_guard = params.enable_rot_jump_guard &&
                                             !rot_guard.ever_had_slam &&
+                                            !stereo_3d_est.valid_step &&
+                                            (eff_parallax_px < 1.15) &&
                                             (dynamic_cast<TrackSIM*>(trackFEATS) == nullptr);
     const bool apply_reacq_damping = apply_rot_ramp || apply_coldstart_lock_guard || ((cur_blind_dt <= 0.70) && ((post_blind_reacq_frames > 0) || slam_starved));
 
@@ -1515,6 +1834,12 @@ void VioManager::do_feature_propagate_update(double timestamp) {
     rT5 = GET_TIMING;
 
     updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+    for (Feature* fc : early_stereo_slam_cands) {
+        if (fc != nullptr && state->_features_SLAM.find(fc->featid) == state->_features_SLAM.end()) {
+            // Preserve active KLT multi-frame history if early stereo candidate did not initialize this frame
+            fc->to_delete = false;
+        }
+    }
     rT6 = GET_TIMING;
 
     if (tighten_rot_fi) {
@@ -1531,16 +1856,16 @@ void VioManager::do_feature_propagate_update(double timestamp) {
     const int real_accepted_delay = static_cast<int>(feats_slam_DELAYED.size());
     const int accepted_visual     = real_accepted_msckf + real_accepted_slam + real_accepted_delay;
 
-    // Detect healthy real 3D translation so we NEVER clip real walking/desk-loop speed to 0.20 m/s!
+    // Detect healthy real 3D translation (including fixed-baseline stereo-verified backward/forward axial walking!)
     const bool healthy_translation =
         !zupt_active &&
         !visual_steady_hold &&
         !pure_inplace_rotation &&
         !parallax_inplace_turn &&
-        (accepted_visual >= 6) &&
-        (real_accepted_slam >= 3 || real_accepted_msckf >= 6) &&
-        (n_parallax_tracks >= 8 && med_parallax_px >= 1.45) &&
-        (frame_omega_rps < 1.35);
+        ((accepted_visual >= 5 && (real_accepted_slam >= 2 || real_accepted_msckf >= 5)) ||
+         (stereo_3d_est.valid_step && !coldstart_stationary_active)) &&
+        ((n_parallax_tracks >= 8 && eff_parallax_px >= 1.28) || stereo_3d_est.valid_step) &&
+        (frame_omega_rps < 2.50);
 
     if (healthy_translation) {
         rot_guard.had_rot_starvation = false;
@@ -1587,13 +1912,19 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         } else {
             const Eigen::Vector3d dp_vis_upd = state->_imu->pos() - pre_update_pos;
             const Eigen::Vector3d dv_vis_upd = state->_imu->vel() - pre_update_vel;
-            const bool high_rs_or_sparse = !healthy_translation &&
-                                           ((eff_omega_rps > 0.70) || pure_inplace_rotation || parallax_inplace_turn || low_slam_rot_starved ||
-                                            (zupt_active && window_omega_rps > 0.45) ||
-                                            (real_accepted_slam <= 2 && (accepted_visual <= 5 || eff_omega_rps > 0.25)));
             const bool inplace_turn_any = pure_inplace_rotation || parallax_inplace_turn;
-            const double max_vis_step_m  = zupt_active ? 0.0004 : (visual_steady_hold ? 0.0008 : (inplace_turn_any ? 0.0028 : (high_rs_or_sparse ? 0.008 : (healthy_translation ? 0.055 : 0.025))));
-            const double max_vis_vel_mps = zupt_active ? 0.002  : (visual_steady_hold ? 0.004  : (inplace_turn_any ? 0.020  : (high_rs_or_sparse ? 0.045 : (healthy_translation ? 0.480 : 0.240))));
+            const bool rs_sparse_high_omega =
+                !stereo_3d_est.valid_step &&
+                (eff_omega_rps > 0.94) &&
+                (real_accepted_slam <= 2 && accepted_visual <= 6);
+            const bool zero_parallax_sparse =
+                !healthy_translation &&
+                !stereo_3d_est.valid_step &&
+                ((eff_parallax_px < 1.15) || low_slam_rot_starved || (zupt_active && window_omega_rps > 0.45));
+            const bool damp_rs_or_zero = rs_sparse_high_omega || zero_parallax_sparse;
+            // Unlimited translation speed/step response (eta = 1.0 on all real-parallax translating frames)
+            const double max_vis_step_m  = zupt_active ? 0.0004 : (visual_steady_hold ? 0.0008 : (inplace_turn_any ? 0.0028 : (damp_rs_or_zero ? 0.008 : 1e6)));
+            const double max_vis_vel_mps = zupt_active ? 0.002  : (visual_steady_hold ? 0.004  : (inplace_turn_any ? 0.020  : (damp_rs_or_zero ? 0.045 : 1e6)));
             const double eta_pos = (dp_vis_upd.norm() > max_vis_step_m) ? (max_vis_step_m / dp_vis_upd.norm()) : 1.0;
             const double eta_vel = (dv_vis_upd.norm() > max_vis_vel_mps) ? (max_vis_vel_mps / dv_vis_upd.norm()) : 1.0;
             const double eta = std::min(eta_pos, eta_vel);
@@ -1644,18 +1975,62 @@ void VioManager::do_feature_propagate_update(double timestamp) {
 
     const int num_post_slam = static_cast<int>(state->_features_SLAM.size());
 
-    // POST-UPDATE BLIND / CHI2-REJECTED OPEN-LOOP IMU REWIND:
-    // Whenever 0 visual constraints actually passed chi2 (or 0 SLAM + <=1 MSCKF), NEVER allow open-loop consumer
-    // MEMS IMU gravity-leak integration to accelerate velocity into 25cm..2.1m surges (fixes BOTH 151706 F263-F269 AND 142653 F1004/F1038!).
+    // STEREO 3D FRAME-TO-FRAME TRANSLATION TRACKING WHEN SLAM IS SPARSE (<=1 SLAM LANDMARK):
+    // Guarantees immediate 1:1 backward ("往后退") & forward 3D response even during post-turn SLAM=0 intervals,
+    // shifting ONLY the current IMU & current clone (preserving true inter-clone 3D baselines for triangulation!).
+    const bool use_stereo_3d_low_slam_step =
+        is_uvc_rig &&
+        !zupt_active &&
+        !coldstart_stationary_active &&
+        !visual_steady_hold &&
+        !pure_inplace_rotation &&
+        !parallax_inplace_turn &&
+        stereo_3d_est.valid_step &&
+        (real_accepted_slam <= 1);
+
+    if (use_stereo_3d_low_slam_step && state->_imu->pos().allFinite() && prev_frame_vel.allFinite()) {
+        const Eigen::Vector3d dp_ekf = state->_imu->pos() - prev_frame_pos;
+        const double w_st = (accepted_visual <= 2) ? 0.80 : 0.58;
+        const Eigen::Vector3d dp_blend = w_st * stereo_3d_est.dp_I_in_G + (1.0 - w_st) * dp_ekf;
+        const Eigen::Vector3d p_target = prev_frame_pos + dp_blend;
+        const Eigen::Vector3d dp_adj = p_target - state->_imu->pos();
+        const Eigen::Vector3d v_target = 0.72 * (dp_blend / dt_frame_sec) + 0.28 * prev_frame_vel;
+
+        Eigen::Matrix<double, 16, 1> iv_s = state->_imu->value();
+        iv_s.block<3, 1>(4, 0) = p_target;
+        iv_s.block<3, 1>(7, 0) = v_target;
+        state->_imu->set_value(iv_s);
+        if (state->_options.do_fej) {
+            Eigen::Matrix<double, 16, 1> if_s = state->_imu->fej();
+            if_s.block<3, 1>(4, 0) += dp_adj;
+            if_s.block<3, 1>(7, 0) = v_target;
+            state->_imu->set_fej(if_s);
+        }
+        auto it_cs = state->_clones_IMU.find(timestamp);
+        if (it_cs != state->_clones_IMU.end() && it_cs->second != nullptr) {
+            Eigen::Matrix<double, 7, 1> cv_s = it_cs->second->value();
+            cv_s.block<3, 1>(4, 0) += dp_adj;
+            it_cs->second->set_value(cv_s);
+            if (state->_options.do_fej) {
+                Eigen::Matrix<double, 7, 1> cf_s = it_cs->second->fej();
+                cf_s.block<3, 1>(4, 0) += dp_adj;
+                it_cs->second->set_fej(cf_s);
+            }
+        }
+        damp_clamped_imu_pos_vel_cov(state, state->_Cov, 0.90, -1.0, 0.140);
+    }
+
+    // POST-UPDATE BLIND / CHI2-REJECTED OPEN-LOOP IMU REWIND (with PSD covariance damping!):
     const bool post_update_blind =
         is_uvc_rig &&
         !zupt_active &&
         !coldstart_stationary_active &&
+        !use_stereo_3d_low_slam_step &&
         (accepted_visual == 0 || (real_accepted_slam == 0 && accepted_visual <= 2 && !healthy_translation));
 
     if (post_update_blind && state->_imu->pos().allFinite() && prev_frame_vel.allFinite()) {
         rot_guard.had_rot_starvation = true;
-        rot_guard.ramp_frames = std::max(rot_guard.ramp_frames, 5);
+        rot_guard.ramp_frames = std::max(rot_guard.ramp_frames, 4);
         const double tau_b = (frame_omega_rps < 0.30) ? 0.055 : 0.085;
         Eigen::Vector3d v_b = prev_frame_vel * std::exp(-dt_frame_sec / tau_b);
         const double v_b_cap = std::clamp(0.08 * frame_omega_rps, 0.006, 0.110);
@@ -1670,10 +2045,54 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             if_b.block<3, 1>(7, 0) = v_b;
             state->_imu->set_fej(if_b);
         }
+        damp_clamped_imu_pos_vel_cov(state, state->_Cov, 0.50, 0.085, 0.120);
+    }
+
+    // POST-UPDATE 2-DOF QUASI-1G ROLL/PITCH GRAVITY ALIGNMENT GUARD (strictly zero global yaw change):
+    // Runs AFTER visual updates so noisy rolling-shutter SLAM re-acquisitions (e.g. 122056 F871 & F1094) can NEVER
+    // yank Roll/Pitch 5..11 deg away from true physical 1g gravity and leak 1..2 m/s^2 horizontal drift!
+    if (is_uvc_rig && has_a_mean_frame) {
+        const bool strict_static_1g =
+            (zupt_active || visual_steady_hold || frame_omega_rps <= 0.18) &&
+            (frame_omega_rps <= 0.18) &&
+            (frame_alin_mps2 <= 0.25) &&
+            (frame_astd_mps2 <= 0.21) &&
+            (window_adyn_span_mps2 <= 0.50);
+        const bool gentle_quasi_1g =
+            !strict_static_1g &&
+            (frame_omega_rps <= 0.36) &&
+            (frame_alin_mps2 <= 0.35) &&
+            (frame_astd_mps2 <= 0.30) &&
+            (window_adyn_span_mps2 <= 0.68);
+        if (strict_static_1g || gentle_quasi_1g) {
+            const double deadzone_deg = strict_static_1g ? 0.70 : 1.55;
+            const double g_gain       = strict_static_1g ? 0.26 : 0.38;
+            const double g_max_deg    = strict_static_1g ? 0.65 : 1.50;
+            Eigen::Matrix3d R_tilt_post = Eigen::Matrix3d::Identity();
+            if (apply_gravity_tilt_trim_on_state(state, a_mean_frame_saved, deadzone_deg, g_gain, g_max_deg, R_tilt_post)) {
+                auto rot_cov_3 = [&](int idx) {
+                    if (idx >= 0 && idx + 3 <= state->_Cov.rows()) {
+                        state->_Cov.middleRows(idx, 3) = R_tilt_post * state->_Cov.middleRows(idx, 3);
+                        state->_Cov.middleCols(idx, 3) = state->_Cov.middleCols(idx, 3) * R_tilt_post.transpose();
+                    }
+                };
+                const int imu_id_rc = state->_imu->id();
+                rot_cov_3(imu_id_rc + 3);
+                rot_cov_3(imu_id_rc + 6);
+                for (const auto& kv_c : state->_clones_IMU) {
+                    if (kv_c.second != nullptr) rot_cov_3(kv_c.second->id() + 3);
+                }
+                for (const auto& kv_f : state->_features_SLAM) {
+                    Landmark* lm = kv_f.second;
+                    if (lm != nullptr && lm->_feat_representation == LandmarkRepresentation::Representation::GLOBAL_3D) {
+                        rot_cov_3(lm->id());
+                    }
+                }
+            }
+        }
     }
 
     // Smoothly bound online camera-IMU timeoffset convergence inside physical UVC mid-exposure window:
-    // Prevents wrong-way negative dip (-10.1 ms in 122056) on sparse whip turns while allowing clean mid-exposure tracking!
     if(state->_options.do_calib_camera_timeoffset) {
         const bool dt_observable = !zupt_active &&
                                    !coldstart_stationary_active &&
@@ -1688,13 +2107,9 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         double dt_lo = params.calib_dt_min_sec;
         double dt_hi = params.calib_dt_max_sec;
         if (is_uvc_rig) {
-            if (params.rolling_shutter_dt_sec >= 0.015 && params.calib_camimu_dt < 0.0) {
-                dt_lo = std::max(dt_lo, 0.0020); // Physical UVC mid-exposure + USB delay is strictly >= +2.0 ms
-                dt_hi = std::min(dt_hi, params.calib_camimu_dt + 0.0300);
-            } else {
-                dt_lo = std::max(dt_lo, params.calib_camimu_dt - 0.0150);
-                dt_hi = std::min(dt_hi, params.calib_camimu_dt + 0.0250);
-            }
+            const double lo_margin = (params.has_offline_camimu_dt && params.calib_camimu_dt < -0.003) ? 0.0050 : 0.0175;
+            dt_lo = std::max(dt_lo, params.calib_camimu_dt - lo_margin);
+            dt_hi = std::min(dt_hi, params.calib_camimu_dt + 0.0300);
         }
         clamped_dt = std::clamp(clamped_dt, dt_lo, dt_hi);
         if(std::abs(clamped_dt - state->_calib_dt_CAMtoIMU->value()(0)) > 1e-12) {
@@ -1735,15 +2150,15 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         }
     }
 
-    // Gauge-Invariant Total Frame Step Limiter (never clips healthy_translation!):
+    // Gauge-Invariant Total Frame Step Limiter (strictly stationary / blind / pure in-place turns; never clips translation!):
     const bool apply_step_guard = params.enable_rot_jump_guard &&
                                   !healthy_translation &&
+                                  !stereo_3d_est.valid_step &&
                                   (zupt_active || visual_steady_hold || post_update_blind || parallax_inplace_turn ||
-                                   apply_coldstart_lock_guard || low_slam_rot_starved || pure_inplace_rotation ||
-                                   (rot_guard.had_rot_starvation || rot_guard.ramp_frames > 0));
+                                   apply_coldstart_lock_guard || low_slam_rot_starved || pure_inplace_rotation);
     if (apply_step_guard && state->_imu->pos().allFinite()) {
         const Eigen::Vector3d dp_total = state->_imu->pos() - prev_frame_pos;
-        double max_reanchor_step_m = 0.024;
+        double max_reanchor_step_m = 0.0090;
         if (zupt_active) {
             max_reanchor_step_m = 0.0004;
         } else if (visual_steady_hold) {
@@ -1754,8 +2169,6 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             max_reanchor_step_m = std::clamp(0.045 * frame_omega_rps * dt_frame_sec + 0.0012, 0.0020, 0.0075);
         } else if (pure_inplace_rotation) {
             max_reanchor_step_m = std::clamp(0.035 * frame_omega_rps * dt_frame_sec + 0.0012, 0.0025, 0.0065);
-        } else if (low_slam_rot_starved) {
-            max_reanchor_step_m = 0.0090;
         }
         if (dp_total.norm() > max_reanchor_step_m) {
             const Eigen::Vector3d gauge_shift = dp_total * (max_reanchor_step_m / dp_total.norm() - 1.0);
@@ -1772,12 +2185,10 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                     if (imu_v.block<3, 1>(7, 0).norm() > 0.090) {
                         imu_v.block<3, 1>(7, 0) *= (0.090 / imu_v.block<3, 1>(7, 0).norm());
                     }
+                } else if (apply_coldstart_lock_guard) {
+                    imu_v.block<3, 1>(7, 0) *= 0.25;
                 } else {
-                    const double v_factor = (apply_coldstart_lock_guard && eff_omega_rps < 0.35) ? 0.25 : 0.58;
-                    imu_v.block<3, 1>(7, 0) *= v_factor;
-                    if (imu_v.block<3, 1>(7, 0).norm() > 0.18) {
-                        imu_v.block<3, 1>(7, 0) *= (0.18 / imu_v.block<3, 1>(7, 0).norm());
-                    }
+                    imu_v.block<3, 1>(7, 0) *= 0.58;
                 }
                 state->_imu->set_value(imu_v);
                 if (state->_options.do_fej) {
@@ -1826,7 +2237,7 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                                   (frame_omega_rps > 0.55 || window_omega_rps > 0.70 ||
                                    real_accepted_slam < 4 || accepted_visual < 8 ||
                                    post_update_blind || parallax_inplace_turn || pure_inplace_rotation || apply_reacq_damping);
-        const bool freeze_ba_now = zupt_active || visual_steady_hold || rs_or_sparse || (med_parallax_px < 0.90);
+        const bool freeze_ba_now = zupt_active || visual_steady_hold || rs_or_sparse || (eff_parallax_px < 0.90);
         const double max_dbg = has_bias_anchor_
             ? (zupt_active ? 0.00004 : (visual_steady_hold ? 0.00003 : (rs_or_sparse ? 0.00001 : 0.00005)))
             : (zupt_active ? 0.00020 : (rs_or_sparse ? 0.00003 : 0.00015));
@@ -1884,45 +2295,68 @@ void VioManager::do_feature_propagate_update(double timestamp) {
         state->_imu->pos().allFinite()) {
 
         const bool zero_trans_for_anchor =
-            (n_parallax_tracks < 8)
-                ? (state->_imu->vel().norm() < 0.05 && frame_alin_mps2 < 0.28)
-                : (med_parallax_px <= 0.90 && p75_parallax_px <= 1.45);
+            !stereo_3d_est.valid_step &&
+            ((n_parallax_tracks < 8)
+                ? (state->_imu->vel().norm() < 0.06 && frame_alin_mps2 < 0.30)
+                : (eff_parallax_px <= 0.92 && eff_p75_parallax_px <= 1.48));
         const bool settled_for_anchor =
             !healthy_translation &&
             zero_trans_for_anchor &&
             (zupt_active ||
              visual_steady_hold ||
-             (frame_omega_rps < 0.18 &&
-              window_omega_rps < 0.30 &&
-              state->_imu->vel().norm() < 0.10 &&
-              frame_alin_mps2 < 0.45 &&
-              (num_post_slam >= 4 || accepted_visual >= 6)));
+             (frame_omega_rps < 0.24 &&
+              window_omega_rps < 0.40 &&
+              state->_imu->vel().norm() < 0.16 &&
+              frame_alin_mps2 < 0.46));
+
+        const bool can_query_handheld_reloc =
+            settled_for_anchor ||
+            (!pure_inplace_rotation &&
+             !parallax_inplace_turn &&
+             (frame_omega_rps <= 0.61) &&
+             (window_omega_rps <= 0.85) &&
+             (state->_imu->vel().norm() <= 0.70) &&
+             (frame_alin_mps2 <= 1.35));
 
         bool matched_existing_anchor = false;
 
-        if (!settled_for_anchor) {
-            if (healthy_translation || (n_parallax_tracks >= 8 && med_parallax_px > 1.35)) {
-                pending_anchor_dp_.setZero();
-                pending_anchor_dyaw_ = 0.0;
-            } else if (frame_omega_rps > 0.35) {
-                pending_anchor_dp_ *= 0.50;
-                pending_anchor_dyaw_ *= 0.50;
-                if (pending_anchor_dp_.norm() < 5e-4) pending_anchor_dp_.setZero();
-                if (std::abs(pending_anchor_dyaw_) < 2e-4) pending_anchor_dyaw_ = 0.0;
+        if (!can_query_handheld_reloc) {
+            stereo_anchor_bank_.notify_reloc_gate_skipped();
+            if (frame_omega_rps > 0.95) {
+                pending_anchor_dp_ *= 0.80;
+                pending_anchor_dyaw_ *= 0.80;
             }
+            if (pending_anchor_dp_.norm() < 5e-4) pending_anchor_dp_.setZero();
+            if (std::abs(pending_anchor_dyaw_) < 2e-4) pending_anchor_dyaw_ = 0.0;
         } else {
-            const bool urgent_query = (pending_anchor_dp_.norm() > 0.012) || (consecutive_no_slam_frames > 0) || rot_guard.had_rot_starvation;
+            const bool high_drift_or_reacq =
+                (pending_anchor_dp_.norm() >= 0.050) ||
+                (std::abs(pending_anchor_dyaw_) >= (3.0 * M_PI / 180.0)) ||
+                (consecutive_no_slam_frames > 0) ||
+                (post_blind_reacq_frames > 0) ||
+                (stereo_anchor_bank_.frames_since_zero_slam() < 6);
+            const int query_stride = high_drift_or_reacq ? 1 : 3;
             StereoAnchorMatchResult reloc = stereo_anchor_bank_.try_relocalize(
                 state, timestamp,
                 latest_stereo_img0_, latest_stereo_img1_,
                 latest_stereo_cid0_, latest_stereo_cid1_,
-                frame_omega_rps, urgent_query
+                frame_omega_rps, query_stride
             );
 
-            if (reloc.valid && (reloc.anchor_is_pinned || reloc.num_stereo_inliers >= 7)) {
+            const bool strong_handheld_match =
+                settled_for_anchor
+                    ? (reloc.anchor_is_pinned || reloc.num_stereo_inliers >= 7)
+                    : ((reloc.anchor_is_pinned || reloc.num_stereo_inliers >= 9) &&
+                       reloc.num_inliers >= 18 &&
+                       reloc.num_stereo_inliers >= 8 &&
+                       reloc.reproj_rmse_px <= 2.15);
+
+            if (reloc.valid && strong_handheld_match) {
                 matched_existing_anchor = true;
                 if (reloc.dp_G.norm() > 0.005 || std::abs(reloc.dyaw_rad) > (0.25 * M_PI / 180.0)) {
-                    const double alpha = reloc.anchor_is_pinned ? 0.70 : 0.54;
+                    const double alpha = settled_for_anchor
+                        ? (reloc.anchor_is_pinned ? 0.72 : 0.56)
+                        : (reloc.anchor_is_pinned ? 0.62 : 0.46);
                     pending_anchor_dp_ = (1.0 - alpha) * pending_anchor_dp_ + alpha * reloc.dp_G;
                     const double dyaw_diff = wrap_angle_pi(reloc.dyaw_rad - pending_anchor_dyaw_);
                     pending_anchor_dyaw_ = wrap_angle_pi(pending_anchor_dyaw_ + alpha * dyaw_diff);
@@ -1933,42 +2367,40 @@ void VioManager::do_feature_propagate_update(double timestamp) {
 
                 // If stereo 6-DOF anchor match shows >1.0 deg Roll/Pitch drift while settled, gently trim 2-DOF tilt
                 // toward the stereo anchor's global gravity vector (verified against current IMU accelerometer!)
-                if (reloc.tilt_diff_deg > 1.0 && frame_omega_rps <= 0.16 && has_a_mean_frame && frame_alin_mps2 <= 0.40) {
+                if (settled_for_anchor && reloc.tilt_diff_deg > 1.0 && frame_omega_rps <= 0.16 && has_a_mean_frame && frame_alin_mps2 <= 0.40) {
                     const Eigen::Vector3d g_I_pnp = reloc.R_GtoI_opt.col(2);
                     const Eigen::Vector3d g_I_imu = a_mean_frame_saved.normalized();
                     const double imu_pnp_agree_deg = std::acos(std::clamp(g_I_pnp.dot(g_I_imu), -1.0, 1.0)) * (180.0 / M_PI);
                     if (imu_pnp_agree_deg <= 3.8) {
                         Eigen::Matrix3d R_tilt_reloc = Eigen::Matrix3d::Identity();
                         if (apply_gravity_tilt_trim_on_state(state, g_I_pnp * params.gravity.norm(), 0.35, 0.28, 0.65, R_tilt_reloc)) {
-                            {
-            auto rot_cov_3 = [&](int idx) {
-                if (idx >= 0 && idx + 3 <= state->_Cov.rows()) {
-                    state->_Cov.middleRows(idx, 3) = R_tilt_reloc * state->_Cov.middleRows(idx, 3);
-                    state->_Cov.middleCols(idx, 3) = state->_Cov.middleCols(idx, 3) * R_tilt_reloc.transpose();
-                }
-            };
-            const int imu_id_rc = state->_imu->id();
-            rot_cov_3(imu_id_rc + 3);
-            rot_cov_3(imu_id_rc + 6);
-            for (const auto& kv_c : state->_clones_IMU) {
-                if (kv_c.second != nullptr) rot_cov_3(kv_c.second->id() + 3);
-            }
-            for (const auto& kv_f : state->_features_SLAM) {
-                Landmark* lm = kv_f.second;
-                if (lm != nullptr && lm->_feat_representation == LandmarkRepresentation::Representation::GLOBAL_3D) {
-                    rot_cov_3(lm->id());
-                }
-            }
-        }
+                            auto rot_cov_3 = [&](int idx) {
+                                if (idx >= 0 && idx + 3 <= state->_Cov.rows()) {
+                                    state->_Cov.middleRows(idx, 3) = R_tilt_reloc * state->_Cov.middleRows(idx, 3);
+                                    state->_Cov.middleCols(idx, 3) = state->_Cov.middleCols(idx, 3) * R_tilt_reloc.transpose();
+                                }
+                            };
+                            const int imu_id_rc = state->_imu->id();
+                            rot_cov_3(imu_id_rc + 3);
+                            rot_cov_3(imu_id_rc + 6);
+                            for (const auto& kv_c : state->_clones_IMU) {
+                                if (kv_c.second != nullptr) rot_cov_3(kv_c.second->id() + 3);
+                            }
+                            for (const auto& kv_f : state->_features_SLAM) {
+                                Landmark* lm = kv_f.second;
+                                if (lm != nullptr && lm->_feat_representation == LandmarkRepresentation::Representation::GLOBAL_3D) {
+                                    rot_cov_3(lm->id());
+                                }
+                            }
                         }
                     }
                 }
             }
 
             if (pending_anchor_dp_.norm() > 4e-4 || std::abs(pending_anchor_dyaw_) > 1e-4) {
-                const double gain = (recovery_count > 0) ? 0.38 : 0.32;
-                const double max_pos_step_m = 0.014; // Smooth <= 1.4 cm/frame glide (zero visible snap!)
-                const double max_yaw_step_r = 1.20 * (M_PI / 180.0);
+                const double gain = settled_for_anchor ? ((recovery_count > 0) ? 0.42 : 0.38) : 0.34;
+                const double max_pos_step_m = std::clamp(0.32 * pending_anchor_dp_.norm(), 0.020, 0.115);
+                const double max_yaw_step_r = 1.60 * (M_PI / 180.0);
 
                 Eigen::Vector3d step_dp = gain * pending_anchor_dp_;
                 if (step_dp.norm() > max_pos_step_m) {
@@ -1979,7 +2411,7 @@ void VioManager::do_feature_propagate_update(double timestamp) {
                 apply_se2_z_gauge_step(step_dp, step_dyaw);
                 pending_anchor_dp_ -= step_dp;
                 pending_anchor_dyaw_ = wrap_angle_pi(pending_anchor_dyaw_ - step_dyaw);
-                if (pending_anchor_dp_.norm() > 0.008 && !zupt_active) {
+                if (settled_for_anchor && pending_anchor_dp_.norm() > 0.008 && !zupt_active) {
                     Eigen::Matrix<double, 16, 1> iv_r = state->_imu->value();
                     iv_r.block<3, 1>(7, 0) *= 0.35;
                     state->_imu->set_value(iv_r);
@@ -2086,7 +2518,7 @@ void VioManager::do_feature_propagate_update(double timestamp) {
 
         if(!finite_ok) {
             recover_sliding_window(timestamp, "non-finite filter state");
-        } else if(accepted_visual > 0 && cur_speed < 1.35 && post_blind_reacq_frames == 0 && !(blind_dt > 1.5 && blind_disp > 1.10)) {
+        } else if(accepted_visual > 0 && cur_speed < 15.0 && post_blind_reacq_frames == 0 && !(is_uvc_rig && blind_dt > 1.8 && blind_disp > 3.00)) {
             consecutive_lockout_frames = 0;
             last_good_update_time = timestamp;
             last_good_pos = state->_imu->pos();
@@ -2108,9 +2540,9 @@ void VioManager::do_feature_propagate_update(double timestamp) {
             const bool cooldown_ok = (last_recovery_time < 0.0) || ((timestamp - last_recovery_time) >= 1.2);
 
             if(cooldown_ok) {
-                if(consecutive_lockout_frames >= 4 && blind_dt > 0.60 && (cur_speed > 0.45 || blind_disp > 0.35)) {
+                if(consecutive_lockout_frames >= 4 && blind_dt > 0.60 && (cur_speed > 3.50 || blind_disp > 1.80)) {
                     recover_sliding_window(timestamp, "chi2 lockout spiral after low-texture interval");
-                } else if(blind_dt > 1.5 && (cur_speed > 1.8 || blind_disp > 1.10)) {
+                } else if(blind_dt > 1.8 && (cur_speed > 5.00 || blind_disp > 3.00)) {
                     recover_sliding_window(timestamp, "prolonged visual outage velocity runaway");
                 }
             }

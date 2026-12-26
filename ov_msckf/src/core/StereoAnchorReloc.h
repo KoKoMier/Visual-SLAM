@@ -3,14 +3,14 @@
  *
  * Eliminates both short-term and multi-minute cumulative (x, y, z, yaw) drift across repeated fast rotations
  * (>180-390 deg/s), long zero-SLAM FOV wipeouts, and multi-waypoint trajectories by maintaining:
- *   - Tier-0 (Origin-Pinned): up to 8 immutable stereo 3D ORB keyframes near the starting workspace
- *   - Tier-1 (Spatial Waypoints): up to 24 settled stereo 3D ORB keyframes distributed across visited places
+ *   - Tier-0 (Origin-Pinned): up to 10 immutable stereo 3D ORB keyframes near the starting workspace
+ *   - Tier-1 (Spatial Waypoints): up to 22 settled stereo 3D ORB keyframes distributed across visited places
  *
- * STRICTLY SETTLED / ZERO-PARALLAX RELOCALIZATION:
- *   - Never runs or applies pose adjustments during active rotation or active translation (zero mid-turn sliding).
- *   - Performs full 6-DOF left+right stereo Gauss-Newton pose refinement so transient EKF Roll/Pitch drift
- *     (up to 14.5 deg after long 0-SLAM intervals) never biases 3D anchor position or fails pixel RMSE gating,
- *     then smoothly trims the VIO gauge (dx, dy, dz, dyaw) and optional settled tilt residual.
+ * RK3566 / 15Hz REAL-TIME OPTIMIZATIONS:
+ *   - Adaptive query striding (stride=3 during low-drift handheld/settled tracking, stride=1 during >5cm drift or post-blind recovery)
+ *   - Same-timestamp StereoFrameFeatures cache eliminating double ORB+stereo extraction between try_relocalize & try_add_anchor
+ *   - 64-bit hardware POPCNT 256-bit Hamming matcher (zero per-anchor DMatch vector heap allocations, zero cv::Mat::row headers)
+ *   - Exact branch-and-bound upper-bound score sorting & pruning before solvePnPRansac + 6-DOF Gauss-Newton
  */
 #ifndef OV_MSCKF_STEREO_ANCHOR_RELOC_H
 #define OV_MSCKF_STEREO_ANCHOR_RELOC_H
@@ -23,7 +23,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <vector>
+
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
 
 #include "state/State.h"
 #include "utils/quat_ops.h"
@@ -44,6 +50,31 @@ struct StereoAnchorMatchResult {
 };
 
 class StereoAnchorBank {
+private:
+    struct CalibData {
+        Eigen::VectorXd intr0;
+        Eigen::VectorXd intr1;
+        bool fisheye0 = false;
+        bool fisheye1 = false;
+        double fx_mean0 = 640.0;
+        Eigen::Matrix3d R_ItoC0 = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d p_IinC0 = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d R_ItoC1 = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d p_IinC1 = Eigen::Vector3d::Zero();
+        Eigen::Matrix3d R_0to1 = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d t_0to1 = Eigen::Vector3d(-0.06, 0.0, 0.0);
+    };
+
+    struct StereoFrameFeatures {
+        std::vector<cv::KeyPoint> kpts0;
+        cv::Mat desc0;
+        std::vector<cv::Point2f> norm0;
+        std::vector<bool> has_stereo;
+        std::vector<Eigen::Vector3d> pts_inC0;
+        std::vector<cv::Point2f> uv1_matched;
+        std::vector<cv::Point2f> norm1_matched;
+    };
+
 public:
     struct AnchorKeyframe {
         int id = 0;
@@ -58,26 +89,33 @@ public:
     };
 
     StereoAnchorBank() {
-        orb_ = cv::ORB::create(600, 1.2f, 4, 16, 0, 2, cv::ORB::FAST_SCORE, 31, 7);
+        orb_ = cv::ORB::create(900, 1.2f, 6, 16, 0, 2, cv::ORB::FAST_SCORE, 31, 7);
         clahe_ = cv::createCLAHE(2.2, cv::Size(8, 8));
-        matcher_ = cv::BFMatcher::create(cv::NORM_HAMMING, false);
     }
 
     void reset() {
         anchors_.clear();
         next_anchor_id_ = 0;
         pinned_count_ = 0;
+        pinned_horizontal_count_ = 0;
         ever_saw_slam_ = false;
         ever_had_zero_slam_ = false;
         origin_chain_locked_ = true;
         frames_since_zero_slam_ = 100;
         query_tick_ = 0;
+        skipped_gate_frames_ = 0;
         reloc_hit_count_ = 0;
+        cached_feat_ts_ = -1.0;
+        cached_feat_valid_ = false;
+        cached_qf_ = StereoFrameFeatures();
+        last_tier1_attempt_ts_ = -10.0;
     }
 
     size_t num_anchors() const { return anchors_.size(); }
     int num_pinned_anchors() const { return pinned_count_; }
     int reloc_hit_count() const { return reloc_hit_count_; }
+    int frames_since_zero_slam() const { return frames_since_zero_slam_; }
+    void notify_reloc_gate_skipped() { skipped_gate_frames_++; }
 
     void notify_tracking_health(int num_slam_feats, double startup_elapsed_s, double dt_slam_delay_s) {
         if (num_slam_feats >= 6) {
@@ -101,18 +139,27 @@ public:
         size_t cid0,
         size_t cid1,
         double frame_omega_rps,
-        bool urgent_reacq
+        int query_stride = 3
     ) {
         StereoAnchorMatchResult best_res;
         if (state == nullptr || state->_imu == nullptr || anchors_.empty()) return best_res;
         if (raw_img0.empty() || raw_img1.empty()) return best_res;
-        // SETTLED / QUASI-STATIC GATE: never run PnP relocalization during active fast rotation or brisk translation,
-        // while tolerating small residual velocity (<0.30 m/s) when caller confirmed physical stillness.
-        if (frame_omega_rps > 0.28 || state->_imu->vel().norm() > 0.30) return best_res;
+        // HANDHELD & SETTLED STEREO 6-DOF GATE: simultaneous left+right stereo exposure solves instantaneous 3D global
+        // pose offset cleanly during handheld micro-motion & slow movement (omega <= 35 deg/s, |v| <= 0.70 m/s).
+        if (frame_omega_rps > 0.61 || state->_imu->vel().norm() > 0.70) {
+            skipped_gate_frames_++;
+            return best_res;
+        }
 
-        query_tick_++;
-        const int stride = urgent_reacq ? 1 : 2;
-        if ((query_tick_ % stride) != 0) return best_res;
+        const int stride = std::max(1, query_stride);
+        if (skipped_gate_frames_ >= 4) {
+            // Query immediately on the first calm frame returning from a fast sweep or turn
+            query_tick_ = 0;
+        } else {
+            query_tick_++;
+        }
+        skipped_gate_frames_ = 0;
+        if (stride > 1 && (query_tick_ % stride) != 0) return best_res;
 
         CalibData cal;
         if (!extract_calib(state, cid0, cid1, cal)) return best_res;
@@ -126,62 +173,108 @@ public:
         }
         if (!any_eligible) return best_res;
 
-        StereoFrameFeatures qf;
-        if (!extract_stereo_features(raw_img0, raw_img1, cal, qf) || static_cast<int>(qf.kpts0.size()) < 22) {
+        const StereoFrameFeatures* qf_ptr = get_or_extract_stereo_features(timestamp, raw_img0, raw_img1, cal);
+        if (qf_ptr == nullptr || static_cast<int>(qf_ptr->kpts0.size()) < 22) {
             return best_res;
         }
+        const StereoFrameFeatures& qf = *qf_ptr;
 
         const Eigen::Matrix3d R_GtoI_est = state->_imu->Rot();
         const Eigen::Vector3d p_IinG_est = state->_imu->pos();
         const Eigen::Vector3d g_I_est = R_GtoI_est.col(2);
 
-        double best_score = -1.0;
-
-        for (const auto& anchor : anchors_) {
-            if (timestamp - anchor.timestamp < 1.10) continue;
-
-            std::vector<std::vector<cv::DMatch>> knn;
-            matcher_->knnMatch(anchor.desc0, qf.desc0, knn, 2);
-
-            std::vector<int> best_a_for_q(qf.kpts0.size(), -1);
-            std::vector<int> best_dist_for_q(qf.kpts0.size(), 999);
-            for (size_t ai = 0; ai < knn.size(); ++ai) {
-                if (knn[ai].size() < 2) continue;
-                const cv::DMatch& m0 = knn[ai][0];
-                const cv::DMatch& m1 = knn[ai][1];
-                if (m0.distance > 58) continue;
-                if (static_cast<float>(m0.distance) > 0.80f * static_cast<float>(std::max(1.0f, m1.distance))) continue;
-                if (m0.trainIdx >= 0 && m0.trainIdx < static_cast<int>(qf.kpts0.size())) {
-                    if (m0.distance < best_dist_for_q[m0.trainIdx]) {
-                        best_dist_for_q[m0.trainIdx] = m0.distance;
-                        best_a_for_q[m0.trainIdx] = static_cast<int>(ai);
-                    }
-                }
-            }
-
+        struct AnchorCandidate {
+            size_t anchor_idx = 0;
+            double max_possible_score = 0.0;
             std::vector<cv::Point3f> obj_pts;
             std::vector<cv::Point2f> img_norm_pts;
             std::vector<int> match_ai;
             std::vector<int> match_qi;
-            obj_pts.reserve(anchor.pts_inG.size());
-            img_norm_pts.reserve(anchor.pts_inG.size());
+        };
+        std::vector<AnchorCandidate> cands;
+        cands.reserve(anchors_.size());
+
+        const int n_q = qf.desc0.rows;
+        std::vector<int> best_a_for_q(qf.kpts0.size(), -1);
+        std::vector<int> best_dist_for_q(qf.kpts0.size(), 999);
+
+        for (size_t a_idx = 0; a_idx < anchors_.size(); ++a_idx) {
+            const auto& anchor = anchors_[a_idx];
+            if (timestamp - anchor.timestamp < 1.10) continue;
+            const int n_a = anchor.desc0.rows;
+            if (n_a < 12 || n_q < 22 || anchor.desc0.cols != 32 || qf.desc0.cols != 32) continue;
+
+            std::fill(best_a_for_q.begin(), best_a_for_q.end(), -1);
+            std::fill(best_dist_for_q.begin(), best_dist_for_q.end(), 999);
+
+            for (int ai = 0; ai < n_a; ++ai) {
+                const std::uint8_t* da = anchor.desc0.ptr<std::uint8_t>(ai);
+                int d0 = 999, d1 = 999, best_qi = -1;
+                for (int qi = 0; qi < n_q; ++qi) {
+                    const int d = hamming256(da, qf.desc0.ptr<std::uint8_t>(qi));
+                    if (d < d0) {
+                        d1 = d0;
+                        d0 = d;
+                        best_qi = qi;
+                    } else if (d < d1) {
+                        d1 = d;
+                    }
+                }
+                if (best_qi < 0 || d0 > 58) continue;
+                if (static_cast<float>(d0) > 0.80f * static_cast<float>(std::max(1, d1))) continue;
+                if (d0 < best_dist_for_q[best_qi]) {
+                    best_dist_for_q[best_qi] = d0;
+                    best_a_for_q[best_qi] = ai;
+                }
+            }
+
+            AnchorCandidate cand;
+            cand.anchor_idx = a_idx;
+            cand.obj_pts.reserve(anchor.pts_inG.size());
+            cand.img_norm_pts.reserve(anchor.pts_inG.size());
+            cand.match_ai.reserve(anchor.pts_inG.size());
+            cand.match_qi.reserve(anchor.pts_inG.size());
 
             for (size_t qi = 0; qi < best_a_for_q.size(); ++qi) {
                 const int ai = best_a_for_q[qi];
                 if (ai < 0) continue;
                 const Eigen::Vector3d& P = anchor.pts_inG[ai];
-                obj_pts.emplace_back(static_cast<float>(P.x()), static_cast<float>(P.y()), static_cast<float>(P.z()));
-                img_norm_pts.push_back(qf.norm0[qi]);
-                match_ai.push_back(ai);
-                match_qi.push_back(static_cast<int>(qi));
+                cand.obj_pts.emplace_back(static_cast<float>(P.x()), static_cast<float>(P.y()), static_cast<float>(P.z()));
+                cand.img_norm_pts.push_back(qf.norm0[qi]);
+                cand.match_ai.push_back(ai);
+                cand.match_qi.push_back(static_cast<int>(qi));
             }
-            if (static_cast<int>(obj_pts.size()) < 12) continue;
+            if (static_cast<int>(cand.obj_pts.size()) < 12) continue;
 
-            cv::Mat K_id = cv::Mat::eye(3, 3, CV_64F);
-            cv::Mat D_zero = cv::Mat::zeros(4, 1, CV_64F);
+            const double seniority = 1.0 / (1.0 + 0.015 * static_cast<double>(anchor.id));
+            cand.max_possible_score =
+                (1.70 * static_cast<double>(cand.obj_pts.size())) *
+                (anchor.is_pinned ? 1.75 : 1.00) * seniority / 0.8;
+            cands.push_back(std::move(cand));
+        }
+
+        std::stable_sort(cands.begin(), cands.end(), [](const AnchorCandidate& a, const AnchorCandidate& b) {
+            return a.max_possible_score > b.max_possible_score;
+        });
+
+        double best_score = -1.0;
+        const cv::Mat K_id = cv::Mat::eye(3, 3, CV_64F);
+        const cv::Mat D_zero = cv::Mat::zeros(4, 1, CV_64F);
+        const double ransac_norm_thresh = 3.2 / std::max(200.0, cal.fx_mean0);
+
+        for (const auto& cand : cands) {
+            // Exact mathematical branch-and-bound: remaining anchors cannot exceed best_score
+            if (best_score > 0.0 && cand.max_possible_score <= best_score) {
+                break;
+            }
+            const auto& anchor = anchors_[cand.anchor_idx];
+            const auto& obj_pts = cand.obj_pts;
+            const auto& img_norm_pts = cand.img_norm_pts;
+            const auto& match_ai = cand.match_ai;
+            const auto& match_qi = cand.match_qi;
+
             cv::Mat rvec, tvec;
             std::vector<int> pnp_inliers;
-            const double ransac_norm_thresh = 3.2 / std::max(200.0, cal.fx_mean0);
             bool pnp_ok = false;
             try {
                 pnp_ok = cv::solvePnPRansac(
@@ -272,6 +365,15 @@ public:
                 continue;
             }
             if ((max_u - min_u) < 70.0f || (max_v - min_v) < 50.0f) continue;
+
+            // Even tighter branch-and-bound before 6-DOF Gauss-Newton using actual verified_m & depth_3d_verified counts
+            const double seniority = 1.0 / (1.0 + 0.015 * static_cast<double>(anchor.id));
+            const double post_verif_max_score =
+                (static_cast<double>(verified_m.size()) + 0.70 * static_cast<double>(depth_3d_verified)) *
+                (anchor.is_pinned ? 1.75 : 1.00) * seniority / 0.8;
+            if (best_score > 0.0 && post_verif_max_score <= best_score) {
+                continue;
+            }
 
             // Joint 6-DOF left+right stereo Gauss-Newton refinement on (R_GtoI_opt, p_IinG_opt):
             // Eliminates Z*sin(tilt_err) lever-arm position bias when EKF Roll/Pitch drifted slightly during 0-SLAM turns!
@@ -368,8 +470,8 @@ public:
             // Stereo 3D-3D depth verification permits safe multi-meter & full-heading loop closure over long runs
             if (dp_corr.norm() > 4.50 || std::abs(dyaw) > (175.0 * M_PI / 180.0)) continue;
 
-            const double score = (static_cast<double>(verified_m.size()) + 0.65 * depth_3d_verified) *
-                                 (anchor.is_pinned ? 1.50 : 1.00) / std::max(0.8, rmse_px);
+            const double score = (static_cast<double>(verified_m.size()) + 0.70 * depth_3d_verified) *
+                                 (anchor.is_pinned ? 1.75 : 1.00) * seniority / std::max(0.8, rmse_px);
             if (score > best_score) {
                 best_score = score;
                 best_res.valid = true;
@@ -417,17 +519,34 @@ public:
         if (elapsed_init < 0.18) return false;
         if (static_cast<int>(state->_clones_IMU.size()) < 4) return false;
 
+        CalibData cal;
+        if (!extract_calib(state, cid0, cid1, cal)) return false;
+
+        const Eigen::Matrix3d R_GtoI = state->_imu->Rot();
+        const Eigen::Vector3d cam_fwd_G = R_GtoI.transpose() * cal.R_ItoC0.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
+        const bool is_horizontal_room_view = (std::abs(cam_fwd_G.z()) <= 0.68);
+
         const Eigen::Vector3d p_IinG = state->_imu->pos();
         const double v_norm = state->_imu->vel().norm();
 
-        // Tier-0: Immutable origin-hemisphere anchors (before first 0-SLAM wipeout, or right after verified Tier-0 lock)
+        // Tier-0: Immutable origin-hemisphere anchors (also pins first horizontal room views if startup pointed at ceiling/desk)
+        const bool can_pin_first_horizontal =
+            is_horizontal_room_view &&
+            (pinned_horizontal_count_ < 4) &&
+            (elapsed_init <= 40.0) &&
+            (p_IinG.norm() <= 0.36) &&
+            (frame_omega_rps <= 0.22) &&
+            (v_norm <= 0.12) &&
+            (num_slam_feats >= 8);
+
         const bool can_pin_origin_tier =
-            (pinned_count_ < 8) &&
-            ((!ever_had_zero_slam_ && elapsed_init <= 12.0) || origin_chain_locked_) &&
-            (p_IinG.norm() <= 0.25) &&
-            (frame_omega_rps <= 0.25) &&
-            (v_norm <= 0.13) &&
-            (num_slam_feats >= 6);
+            (pinned_count_ < 10) &&
+            (can_pin_first_horizontal ||
+             (((!ever_had_zero_slam_ && elapsed_init <= 12.0) || origin_chain_locked_) &&
+              (p_IinG.norm() <= 0.25) &&
+              (frame_omega_rps <= 0.25) &&
+              (v_norm <= 0.13) &&
+              (num_slam_feats >= 6)));
 
         // Tier-1: Long-duration spatial waypoint anchors at genuinely distinct places/headings
         const bool can_add_waypoint_tier =
@@ -441,11 +560,14 @@ public:
 
         if (!can_pin_origin_tier && !can_add_waypoint_tier) return false;
 
-        CalibData cal;
-        if (!extract_calib(state, cid0, cid1, cal)) return false;
-
-        const Eigen::Matrix3d R_GtoI = state->_imu->Rot();
-        const Eigen::Vector3d cam_fwd_G = R_GtoI.transpose() * cal.R_ItoC0.transpose() * Eigen::Vector3d(0.0, 0.0, 1.0);
+        // For non-origin Tier-1 waypoints, piggyback on cached query frames and throttle repeated failed scene checks
+        const bool has_same_frame_cache = (cached_feat_ts_ >= 0.0 && std::abs(timestamp - cached_feat_ts_) < 1e-5);
+        if (!can_pin_origin_tier && !anchors_.empty()) {
+            if (timestamp - last_tier1_attempt_ts_ < 0.36) return false;
+            if (!has_same_frame_cache && (cached_feat_ts_ >= 0.0 && (timestamp - cached_feat_ts_) < 0.30)) {
+                return false;
+            }
+        }
 
         const double min_dist_m  = can_pin_origin_tier ? 0.15 : 0.42;
         const double min_ang_rad = (can_pin_origin_tier ? 14.0 : 30.0) * (M_PI / 180.0);
@@ -459,8 +581,13 @@ public:
             }
         }
 
-        StereoFrameFeatures sf;
-        if (!extract_stereo_features(raw_img0, raw_img1, cal, sf)) return false;
+        if (!can_pin_origin_tier && !anchors_.empty()) {
+            last_tier1_attempt_ts_ = timestamp;
+        }
+
+        const StereoFrameFeatures* sf_ptr = get_or_extract_stereo_features(timestamp, raw_img0, raw_img1, cal);
+        if (sf_ptr == nullptr) return false;
+        const StereoFrameFeatures& sf = *sf_ptr;
 
         AnchorKeyframe kf;
         kf.id = next_anchor_id_++;
@@ -494,6 +621,38 @@ public:
             desc_rows[i].copyTo(kf.desc0.row(static_cast<int>(i)));
         }
 
+        // Prevent duplicate-scene drifted Tier-1 anchors: if an existing anchor already observes the same visual scene
+        // (>=10 clean ratio-tested ORB matches), never register a drifted duplicate pose for that scene!
+        const int dup_thresh = kf.is_pinned ? 20 : 10;
+        const int n_k = kf.desc0.rows;
+        for (const auto& a : anchors_) {
+            if (kf.is_pinned && !a.is_pinned) continue;
+            if (cam_fwd_G.dot(a.cam_fwd_G) < 0.20) continue;
+            const int n_a = a.desc0.rows;
+            if (n_a < dup_thresh || a.desc0.cols != 32 || kf.desc0.cols != 32) continue;
+            int shared_good = 0;
+            for (int ai = 0; ai < n_a; ++ai) {
+                const std::uint8_t* da = a.desc0.ptr<std::uint8_t>(ai);
+                int d0 = 999, d1 = 999;
+                for (int ki = 0; ki < n_k; ++ki) {
+                    const int d = hamming256(da, kf.desc0.ptr<std::uint8_t>(ki));
+                    if (d < d0) {
+                        d1 = d0;
+                        d0 = d;
+                    } else if (d < d1) {
+                        d1 = d;
+                    }
+                }
+                if (d0 <= 56 &&
+                    static_cast<float>(d0) <= 0.84f * static_cast<float>(std::max(1, d1))) {
+                    shared_good++;
+                    if (shared_good >= dup_thresh) {
+                        return false;
+                    }
+                }
+            }
+        }
+
         if (static_cast<int>(anchors_.size()) >= 32) {
             for (auto it = anchors_.begin(); it != anchors_.end(); ++it) {
                 if (!it->is_pinned) {
@@ -502,35 +661,55 @@ public:
                 }
             }
         }
-        if (kf.is_pinned) pinned_count_++;
+        if (kf.is_pinned) {
+            pinned_count_++;
+            if (is_horizontal_room_view) pinned_horizontal_count_++;
+        }
         anchors_.push_back(std::move(kf));
         return true;
     }
 
 private:
-    struct CalibData {
-        Eigen::VectorXd intr0;
-        Eigen::VectorXd intr1;
-        bool fisheye0 = false;
-        bool fisheye1 = false;
-        double fx_mean0 = 640.0;
-        Eigen::Matrix3d R_ItoC0 = Eigen::Matrix3d::Identity();
-        Eigen::Vector3d p_IinC0 = Eigen::Vector3d::Zero();
-        Eigen::Matrix3d R_ItoC1 = Eigen::Matrix3d::Identity();
-        Eigen::Vector3d p_IinC1 = Eigen::Vector3d::Zero();
-        Eigen::Matrix3d R_0to1 = Eigen::Matrix3d::Identity();
-        Eigen::Vector3d t_0to1 = Eigen::Vector3d(-0.06, 0.0, 0.0);
-    };
+    static inline int popcount64(std::uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_popcountll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+        return static_cast<int>(__popcnt64(x));
+#else
+        x = x - ((x >> 1) & 0x5555555555555555ULL);
+        x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+        return static_cast<int>((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+#endif
+    }
 
-    struct StereoFrameFeatures {
-        std::vector<cv::KeyPoint> kpts0;
-        cv::Mat desc0;
-        std::vector<cv::Point2f> norm0;
-        std::vector<bool> has_stereo;
-        std::vector<Eigen::Vector3d> pts_inC0;
-        std::vector<cv::Point2f> uv1_matched;
-        std::vector<cv::Point2f> norm1_matched;
-    };
+    static inline int hamming256(const std::uint8_t* a, const std::uint8_t* b) noexcept {
+        std::uint64_t a0, a1, a2, a3;
+        std::uint64_t b0, b1, b2, b3;
+        std::memcpy(&a0, a, 8);
+        std::memcpy(&a1, a + 8, 8);
+        std::memcpy(&a2, a + 16, 8);
+        std::memcpy(&a3, a + 24, 8);
+        std::memcpy(&b0, b, 8);
+        std::memcpy(&b1, b + 8, 8);
+        std::memcpy(&b2, b + 16, 8);
+        std::memcpy(&b3, b + 24, 8);
+        return popcount64(a0 ^ b0) + popcount64(a1 ^ b1) + popcount64(a2 ^ b2) + popcount64(a3 ^ b3);
+    }
+
+    const StereoFrameFeatures* get_or_extract_stereo_features(
+        double timestamp,
+        const cv::Mat& raw_img0,
+        const cv::Mat& raw_img1,
+        const CalibData& cal
+    ) {
+        if (cached_feat_ts_ >= 0.0 && std::abs(timestamp - cached_feat_ts_) < 1e-5) {
+            return cached_feat_valid_ ? &cached_qf_ : nullptr;
+        }
+        cached_feat_ts_ = timestamp;
+        cached_qf_ = StereoFrameFeatures();
+        cached_feat_valid_ = extract_stereo_features(raw_img0, raw_img1, cal, cached_qf_);
+        return cached_feat_valid_ ? &cached_qf_ : nullptr;
+    }
 
     static bool extract_calib(const State* state, size_t cid0, size_t cid1, CalibData& out) {
         auto it_i0 = state->_cam_intrinsics.find(cid0);
@@ -627,7 +806,8 @@ private:
         cv::Mat desc1;
         orb_->detectAndCompute(img0, cv::noArray(), out.kpts0, out.desc0);
         orb_->detectAndCompute(img1, cv::noArray(), kpts1, desc1);
-        if (out.kpts0.size() < 20 || kpts1.size() < 20 || out.desc0.empty() || desc1.empty()) {
+        if (out.kpts0.size() < 20 || kpts1.size() < 20 || out.desc0.empty() || desc1.empty() ||
+            out.desc0.cols != 32 || desc1.cols != 32) {
             return false;
         }
 
@@ -635,6 +815,7 @@ private:
         std::vector<cv::Point2f> norm1 = undistort_batch(kpts1, cal.intr1, cal.fisheye1);
 
         const size_t N0 = out.kpts0.size();
+        const size_t N1 = kpts1.size();
         out.has_stereo.assign(N0, false);
         out.pts_inC0.assign(N0, Eigen::Vector3d::Zero());
         out.uv1_matched.assign(N0, cv::Point2f(0.0f, 0.0f));
@@ -646,23 +827,24 @@ private:
                    cal.t_0to1.z(), 0.0, -cal.t_0to1.x(),
                   -cal.t_0to1.y(), cal.t_0to1.x(), 0.0;
         const Eigen::Matrix3d E_0to1 = tx_0to1 * cal.R_0to1;
-        const double max_epi_norm = 3.5 / std::max(200.0, cal.fx_mean0);
+        const float max_epi_f = static_cast<float>(3.5 / std::max(200.0, cal.fx_mean0));
 
         for (size_t i = 0; i < N0; ++i) {
             const Eigen::Vector3d r0_epi(out.norm0[i].x, out.norm0[i].y, 1.0);
             const Eigen::Vector3d l1 = E_0to1 * r0_epi;
-            const double l1_xy = std::max(1e-6, std::hypot(l1.x(), l1.y()));
+            const double inv_l1_xy = 1.0 / std::max(1e-6, std::hypot(l1.x(), l1.y()));
+            const float l1_nx = static_cast<float>(l1.x() * inv_l1_xy);
+            const float l1_ny = static_cast<float>(l1.y() * inv_l1_xy);
+            const float l1_nz = static_cast<float>(l1.z() * inv_l1_xy);
+            const std::uint8_t* d0_ptr = out.desc0.ptr<std::uint8_t>(static_cast<int>(i));
 
             int best_j = -1;
             int best_d = 999;
             int second_d = 999;
-            for (size_t j_cand = 0; j_cand < kpts1.size(); ++j_cand) {
-                const double epi_err = std::abs(l1.x() * norm1[j_cand].x + l1.y() * norm1[j_cand].y + l1.z()) / l1_xy;
-                if (epi_err > max_epi_norm) continue;
-                const int dist = static_cast<int>(cv::norm(
-                    out.desc0.row(static_cast<int>(i)),
-                    desc1.row(static_cast<int>(j_cand)),
-                    cv::NORM_HAMMING));
+            for (size_t j_cand = 0; j_cand < N1; ++j_cand) {
+                const float epi_err = std::abs(l1_nx * norm1[j_cand].x + l1_ny * norm1[j_cand].y + l1_nz);
+                if (epi_err > max_epi_f) continue;
+                const int dist = hamming256(d0_ptr, desc1.ptr<std::uint8_t>(static_cast<int>(j_cand)));
                 if (dist < best_d) {
                     second_d = best_d;
                     best_d = dist;
@@ -713,16 +895,21 @@ private:
 
     cv::Ptr<cv::ORB> orb_;
     cv::Ptr<cv::CLAHE> clahe_;
-    cv::Ptr<cv::BFMatcher> matcher_;
     std::vector<AnchorKeyframe> anchors_;
     int next_anchor_id_ = 0;
     int pinned_count_ = 0;
+    int pinned_horizontal_count_ = 0;
     bool ever_saw_slam_ = false;
     bool ever_had_zero_slam_ = false;
     bool origin_chain_locked_ = true;
     int frames_since_zero_slam_ = 100;
     int query_tick_ = 0;
+    int skipped_gate_frames_ = 0;
     int reloc_hit_count_ = 0;
+    double cached_feat_ts_ = -1.0;
+    bool cached_feat_valid_ = false;
+    StereoFrameFeatures cached_qf_;
+    double last_tier1_attempt_ts_ = -10.0;
 };
 
 } // namespace ov_msckf

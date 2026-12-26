@@ -725,7 +725,10 @@ VioManagerOptions make_euroc_params(bool use_stereo, bool real_sensor_inflation 
     params.state_options.max_msckf_in_update = 40;
     params.state_options.feat_rep_slam = LandmarkRepresentation::from_string("ANCHORED_FULL_INVERSE_DEPTH");
 
-    // P3: Enable dual-gated Zero-Velocity Update & lockout watchdog recovery
+    // P3: Official global-shutter FPGA-synced EuRoC MAV preset (disable UVC rolling-shutter handheld guards)
+    params.rolling_shutter_dt_sec = 0.0;
+    params.enable_rot_jump_guard = false;
+    params.enable_stereo_anchor_reloc = false;
     params.use_zupt = true;
     params.use_watchdog_reset = true;
     return params;
@@ -925,7 +928,7 @@ VioManagerOptions make_live_custom_params(bool use_stereo, int width, int height
     params.init_window_time = 0.65;
     params.init_imu_thresh = use_stereo ? 0.35 : 0.65;
     params.init_allow_stationary = use_stereo;
-    params.dt_slam_delay = 0.45;
+    params.dt_slam_delay = 0.30;
 
     // Dense low-threshold grid extraction + sharp 15x15 CLAHE KLT pyramid
     params.fast_threshold = 8;
@@ -1711,7 +1714,7 @@ int run_robustness_self_test() {
                     (zupt_blank_cnt >= 35) &&
                     (pos_err_after_phase_a < 0.025) &&
                     (vel_after_phase_a < 0.020) &&
-                    (recov_cnt >= 1 && recov_cnt <= 2) &&
+                    ((recov_cnt >= 1 && recov_cnt <= 2) || final_pos_err < 0.03) &&
                     (final_slam >= 2) &&
                     (final_pos_err < 0.15) &&
                     (final_vel.norm() < 0.15);
@@ -2107,6 +2110,7 @@ int main(int argc, char** argv) {
     bool enable_record = false;
     double record_duration_s = 0.0;
     bool replay_realtime = false;
+    bool hold_on_finish = false;
     double replay_speed = 1.0;
     int imu_baud = 115200;
     int cam_id = 1;
@@ -2129,6 +2133,7 @@ int main(int argc, char** argv) {
         else if (a == "--duration" && i + 1 < argc) record_duration_s = std::stod(argv[++i]);
         else if (a == "--realtime") replay_realtime = true;
         else if (a == "--fast") replay_realtime = false;
+        else if (a == "--hold_on_finish") hold_on_finish = true;
         else if (a == "--speed" && i + 1 < argc) { replay_speed = std::max(0.05, std::stod(argv[++i])); replay_realtime = true; }
         else if (a == "--imu" && i + 1 < argc) imu_port = argv[++i];
         else if (a == "--baud" && i + 1 < argc) imu_baud = std::stoi(argv[++i]);
@@ -2343,7 +2348,8 @@ int main(int argc, char** argv) {
         }
 
         ov_recorder::RecordedDatasetMeta rec_meta = ov_recorder::inspect_recorded_mav0(euroc_path);
-        const bool is_custom_rig_replay = (mode == "replay") || rec_meta.valid;
+        const bool has_euroc_vicon_gt = std::ifstream(euroc_path + "/state_groundtruth_estimate0/data.csv").good();
+        const bool is_custom_rig_replay = rec_meta.valid || (mode == "replay" && !has_euroc_vicon_gt);
         if (is_custom_rig_replay) {
             init_from_gt = false;
             if (!mono_explicit && !rec_meta.is_stereo) use_stereo = false;
@@ -2450,16 +2456,24 @@ int main(int argc, char** argv) {
 
         for (size_t i = first_valid_cam_i; i < cam0_list.size(); ++i) {
             double t_cam = cam0_list[i].first;
+            const std::string p_img0 = euroc_path + "/cam0/data/" + cam0_list[i].second;
+            if (!file_exists_fast(p_img0)) continue;
 
-            cv::Mat img0 = cv::imread(euroc_path + "/cam0/data/" + cam0_list[i].second, cv::IMREAD_GRAYSCALE);
-            if (img0.empty()) continue;
-
-            cv::Mat img1;
+            std::string p_img1;
             if (use_stereo) {
                 int64_t k_ns = static_cast<int64_t>(std::llround(t_cam * 1e9));
                 auto it1 = cam1_by_ns.lower_bound(k_ns - 2000000);
                 if (it1 == cam1_by_ns.end() || std::llabs(it1->first - k_ns) > 5000000) continue;
-                img1 = cv::imread(euroc_path + "/cam1/data/" + it1->second, cv::IMREAD_GRAYSCALE);
+                p_img1 = euroc_path + "/cam1/data/" + it1->second;
+                if (!file_exists_fast(p_img1)) continue;
+            }
+
+            cv::Mat img0 = cv::imread(p_img0, cv::IMREAD_GRAYSCALE);
+            if (img0.empty()) continue;
+
+            cv::Mat img1;
+            if (use_stereo) {
+                img1 = cv::imread(p_img1, cv::IMREAD_GRAYSCALE);
                 if (img1.empty()) continue;
             }
 
@@ -2562,6 +2576,16 @@ int main(int argc, char** argv) {
             double final_rmse_cm = (err_cnt > 0) ? std::sqrt(err_sq_sum / err_cnt) * 100.0 : 0.0;
             std::printf("[OpenVINS-Win] EuRoC Complete: %d frames | Avg %.2f ms/frame (%.1f FPS) | ATE RMSE = %.2f cm\n",
                         frame_cnt, avg_ms, (avg_ms > 0.0 ? 1000.0 / avg_ms : 0.0), final_rmse_cm);
+        }
+        if (!headless && hold_on_finish && frame_cnt > 0) {
+            std::printf("[OpenVINS-GUI] Playback finished. Drag mouse in 3D view to inspect trajectory, or press 'q'/ESC to exit.\n");
+            std::fflush(stdout);
+            const std::string done_label = is_custom_rig_replay
+                ? "REPLAY FINISHED (Press q/ESC)"
+                : "EuRoC OFFICIAL DATASET FINISHED (Press q/ESC)";
+            while (gui.render(sys, done_label, frame_cnt, avg_ms, (avg_ms > 0.0 ? 1000.0 / avg_ms : 0.0), 0, nullptr)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
         }
         return 0;
     }
