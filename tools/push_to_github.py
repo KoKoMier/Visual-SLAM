@@ -7,15 +7,12 @@ Safely initialize and push Visual-SLAM-OpenVINS to GitHub:
 
 Includes:
   - Full OpenVINS Windows/C++17 codebase, configs, tools, and .bat scripts
-  - datasets/recorded/rec_20261220_104927_stereo_imu (+ latest_recording.txt)
-  - datasets/recorded/rec_20261220_122056_stereo_imu
-  - datasets/recorded/rec_20261226_163030_stereo_imu
   - datasets/EuRoC_MH_01_easy
 
 Excludes:
+  - All local recorded datasets in datasets/recorded/ (kept on local disk only)
   - All runtime logs & outputs/ (and untracks any previously tracked files in outputs/)
   - build_win/ and compiled binaries (.exe, .dll, .obj, .o, .a, .lib)
-  - Unselected recordings (104751, 104840)
 """
 
 import argparse
@@ -201,28 +198,27 @@ def main() -> int:
 
     ensure_euroc_traversable(repo_root)
 
-    # Remove logs, build artifacts, and unselected recordings from Git index (never deletes local disk files)
-    print("[3/5] 正在确保所有运行日志 (outputs/)、编译产物 (build_win/) 与未选录制包从 Git 索引中排除...", flush=True)
+    # Remove logs, build artifacts, and local recorded datasets from Git index (never deletes local disk files)
+    print("[3/5] 正在确保所有运行日志 (outputs/)、编译产物 (build_win/) 与本地录制集 (datasets/recorded/) 从 Git 索引中排除...", flush=True)
     run_git(
         repo_root,
         [
             "rm", "-r", "--cached", "--ignore-unmatch",
             "outputs",
             "build_win",
-            "datasets/recorded/rec_20261220_104751_stereo_imu",
-            "datasets/recorded/rec_20261220_104840_stereo_imu",
+            "datasets/recorded",
         ],
         check=False,
     )
 
-    # Pre-flight verification: ensure zero outputs/ logs and zero >95MB single files
+    # Pre-flight verification: ensure zero outputs/ logs, zero datasets/recorded/, and zero >95MB single files
     cand_res = run_git(repo_root, ["ls-files", "--cached", "--others", "--exclude-standard"], check=True)
     all_candidates = [ln.strip() for ln in cand_res.stdout.splitlines() if ln.strip()]
     oversized = []
     leaked_logs = []
     for rel in all_candidates:
         norm = rel.replace("\\", "/")
-        if norm.startswith("outputs/") or norm.startswith("build_win/") or norm.endswith(".log"):
+        if norm.startswith("outputs/") or norm.startswith("build_win/") or norm.startswith("datasets/recorded/") or norm.endswith(".log"):
             leaked_logs.append(norm)
         full_p = repo_root / rel
         if full_p.is_file():
@@ -273,18 +269,6 @@ def main() -> int:
 
     # Step 4C: Commit & push datasets in safe ~180MB chunks
     dataset_groups = [
-        (
-            "rec_20261220_104927_stereo_imu",
-            ["datasets/recorded/latest_recording.txt", "datasets/recorded/rec_20261220_104927_stereo_imu"],
-        ),
-        (
-            "rec_20261220_122056_stereo_imu",
-            ["datasets/recorded/rec_20261220_122056_stereo_imu"],
-        ),
-        (
-            "rec_20261226_163030_stereo_imu",
-            ["datasets/recorded/rec_20261226_163030_stereo_imu"],
-        ),
         (
             "EuRoC_MH_01_easy",
             ["datasets/EuRoC_MH_01_easy"],
